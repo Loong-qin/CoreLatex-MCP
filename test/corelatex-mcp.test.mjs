@@ -2,6 +2,9 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash, createHmac, randomBytes } from 'node:crypto';
 import { createInterface } from 'node:readline';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { PassThrough, duplexPair } from 'node:stream';
 import { setImmediate } from 'node:timers/promises';
 import { test } from 'node:test';
@@ -64,8 +67,8 @@ function client(t, credential = token) {
   return { input, output, next, send, init, pipes };
 }
 
-async function handshake(c, id = 1, meta) {
-  c.send(call(id, 'connect_task', goal, meta));
+async function handshake(c, id = 1, meta, args = goal, result = { taskId: 'task-1' }) {
+  c.send(call(id, 'connect_task', args, meta));
   const pipe = c.pipes.at(-1);
   const hello = await pipe.read();
   assert.deepEqual(hello, { hello: 1, nonce: hello.nonce });
@@ -76,13 +79,47 @@ async function handshake(c, id = 1, meta) {
   assert.deepEqual(await pipe.read(), { proof: mac('client') });
   pipe.send({ ready: true });
   const first = await pipe.read();
-  assert.deepEqual(first, { id: first.id, tool: 'connect_task', args: goal });
-  pipe.send({ id: first.id, result: { taskId: 'task-1' } });
+  assert.deepEqual(first, { id: first.id, tool: 'connect_task', args });
+  pipe.send({ id: first.id, result });
   const response = await c.next();
   assert.equal(response.id, id);
-  assert.deepEqual(response.result.structuredContent, { taskId: 'task-1' });
+  if (args.projectName && args.projectName !== result.project?.name) assert.equal(failure(response), 'PROJECT_SCOPE');
+  else assert.deepEqual(response.result.structuredContent, result);
   return pipe;
 }
+
+test('an older desktop cannot silently use another project when the user explicitly named one', async t => {
+  const c = client(t);
+  await c.init();
+  const args = { ...goal, projectName: '指定稿件' };
+  const first = await handshake(c, 1, undefined, args, { project: { name: '另一篇' } });
+  assert.ok(first.socket.destroyed);
+  await handshake(c, 2, undefined, args, { project: { name: args.projectName } });
+});
+
+test('profile discovery requires opt-in and never overrides an explicit credential', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'corelatex-discovery-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const entry = fileURLToPath(new URL('../corelatex-mcp.mjs', import.meta.url));
+  const request = [initialize(), call(1, 'connect_task', goal)].map(encode).join('');
+  const error = env => {
+    const vars = { ...process.env, CORELATEX_MCP_PROFILE_DIR: dir };
+    delete vars.CORELATEX_MCP_TOKEN;
+    delete vars.CORELATEX_MCP_PROFILE;
+    const p = spawnSync(process.execPath, [entry], { encoding: 'utf8', env: { ...vars, ...env }, input: request, timeout: 5000 });
+    assert.equal(p.status, 0);
+    assert.ok(!(p.stdout + p.stderr).includes(token));
+    return failure(JSON.parse(p.stdout.trim().split('\n').at(-1)));
+  };
+  const auto = { CORELATEX_MCP_PROFILE: 'active' };
+  const file = path.join(dir, 'active.json');
+  assert.equal(error(auto), 'PROFILE_UNAVAILABLE');
+  fs.writeFileSync(file, JSON.stringify({ version: 2, token }));
+  assert.equal(error(auto), 'PROFILE_UNAVAILABLE');
+  fs.writeFileSync(file, JSON.stringify({ version: 1, token }));
+  assert.equal(error({}), 'INVALID_TOKEN');
+  assert.equal(error({ ...auto, CORELATEX_MCP_TOKEN: 'bad' }), 'INVALID_TOKEN');
+});
 
 test('the standalone file negotiates legacy stdio and exits on EOF, with no non-protocol output', () => {
   const frames = [initialize(), request(undefined, 'notifications/initialized'), request('tools', 'tools/list'),
@@ -134,6 +171,7 @@ test('rejects malformed requests and unsupported actions without opening a pipe'
     request(2, 'shell'), call(3, 'approve_changes'), call(4, 'connect_task', null));
   for (const code of [-32601, -32602, -32602]) assert.equal((await c.next()).error.code, code);
   const invalid = [
+    ['connect_task', { ...goal, projectName: '   ' }], ['connect_task', { ...goal, projectName: 'a'.repeat(121) }],
     ['connect_task', { ...goal, token }], ['connect_task', { intent: 'admin', goal: 'test' }],
     ['connect_task', { ...goal, goal: 'a'.repeat(8001) }], ['read_file', { path: '../main.tex' }],
     ['read_file', { path: 'main.tex', startLine: 7, endLine: 5 }], ['read_file', { path: 'main.tex', startLine: 0 }],
