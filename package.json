@@ -1,0 +1,15 @@
+{
+  "name": "corelatex-mcp",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Local stdio MCP server for CoreLatex Desktop on Windows",
+  "license": "MIT",
+  "repository": "github:Loong-qin/CoreLatex-MCP",
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "test": "node --test"
+  }
+}
