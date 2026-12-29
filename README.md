@@ -1,8 +1,8 @@
 # CoreLatex MCP
 
-[CoreLatex Desktop](https://github.com/Loong-qin/CoreLatex-Desktop) 的本机 MCP 插件，供支持 stdio 的智能体在 Windows 10/11 x64 上使用。智能体可以排查编译错误、补齐经核实的 TeX 宏包、修改草稿并反复试编译。完成后，智能体将草稿提交到桌面版的「合并更改」，由你审核并应用。
+[CoreLatex Desktop](https://github.com/Loong-qin/CoreLatex-Desktop) 的本机 MCP 插件，供支持 stdio 的智能体在 Windows 10/11 x64 上使用。**只需安装 MCP，外部客户端无需安装 Skill。** 0.3.0 提供 33 个工具，覆盖桌面智能体的读稿、改稿、资料查证、工作区、编译预览、协作和任务管理。每次连接后，智能体会收到该任务的实际权限、项目约定和工作流程。
 
-**配置一次，之后按当前项目工作。** 请使用编辑器顶栏「MCP 插件」中带有「自动跟随」的 Windows 桌面构建。已发布的桌面版 1.4.5 不包含此功能，单独更新插件不能让旧桌面版识别当前项目。
+**项目修改由你逐条决定。** 智能体提交编译验证过的草稿后，你可以在原项目的「合并更改」中查看草稿 PDF，逐处编辑、保留或撤销文本修改。附件和删除按文件审核。
 
 ## 让智能体自动安装最新版
 
@@ -12,6 +12,7 @@
 请在本机为我正在使用的智能体自动安装或升级 CoreLatex MCP，使用当前 Windows 用户的全局配置。
 只从 https://github.com/Loong-qin/CoreLatex-MCP 获取 main 的最新提交。用 git clone --depth 1 --branch main 克隆到新建的临时目录，或从同一官方仓库按提交 SHA 下载并解压。核对来源和安装脚本。
 识别当前客户端并只安装到该客户端。Codex 用 codex，Cursor 用 cursor，Claude Desktop 用 claude-desktop。在仓库根目录运行 .\install.ps1 -Client 对应名称。例如在 Codex 中执行 .\install.ps1 -Client codex。使用桌面版自带的 Node.js 或已安装的 Node.js 24+。
+如果本机执行策略禁止 PowerShell 脚本，直接使用同一 Node.js 运行 node install.mjs --client 对应名称，例如 node install.mjs --client codex。两个入口都会验证版本和工具数。
 请实际执行安装，保留现有 MCP、单项目连接和其他偏好，不要读取或输出项目令牌，不要代我开启项目权限。不要更改系统执行策略，也不要关闭正在使用的应用。
 确认安装器返回版本号及工具数，能热重载就重新加载 MCP。汇报版本、提交号和是否需要重新启动客户端。若当前客户端不受支持或权限不足，准确报告阻碍，不要写入其他客户端。
 ```
@@ -20,9 +21,24 @@
 
 ## 第一次连接
 
-1. 在桌面版打开论文，进入「MCP 插件 → 自动跟随」。选择「只读」或「修复」，点击「开启自动跟随」。自动安装的客户端无需复制配置。授权在重启后保留。
-2. 保持桌面版运行，在编辑器选中项目，然后对智能体说“用 CoreLatex 修复当前论文的编译错误，保留数据和排版风格，检查第一页并提交审核。”
-3. 到原项目的「合并更改」检查差异和草稿 PDF。作者应用后才会写入原稿。「修复」允许自动安装经核实缺失的宏包并复编。宏包由同一年份的 TeX Live 项目共享，放弃草稿不会卸载宏包。
+1. 在桌面版打开论文，进入「MCP 插件 → 自动跟随」。选择「只读」或「修复」，按需开启「完整工具」，点击「开启自动跟随」。自动安装的客户端无需复制配置。授权在重启后保留。
+2. 保持桌面版运行，选中项目，对智能体说“用 CoreLatex 修复当前论文的编译错误，保留数据和排版风格，检查第一页并提交审核。”开启完整工具后，还可要求“核对图表引用，在最终稿上逐页检查版面，把改动交给我逐条审阅。”
+3. 到原项目的「合并更改」查看「草稿 PDF」和差异。进入「逐条审查」，可手改绿色内容，再选「保留此修改」或「撤销此修改」。只有保留的修改才写入正文。草稿 PDF 是提交时的快照，手改或只保留部分内容后请重新编译。
+
+### 选择权限
+
+| 桌面授权 | 可执行的操作 |
+| --- | --- |
+| 只读 | 读取项目、查询运行环境、试编译、按页预览和诊断缺包。 |
+| 修复 | 还可修改 UTF-8 `.tex`、`.bib` 草稿，自动补齐真实编译诊断和源码共同确认的缺包并复编。 |
+| 只读 + 完整工具 | 可按权限读取工作区、图片、桌面已启用的技能和项目记忆，查看拼图、联网查证、汇报进度、提问或使用只读协作。 |
+| 修复 + 完整工具 | 还可暂存项目文件的新增、替换和删除，处理工作区、更新记忆、安装依赖、运行允许的脚本或合并并行编辑。 |
+
+「完整工具」需另外开启。智能体仍只传 `read` 或 `repair`，不能自行升级授权。桌面端的联网、脚本和协作设置继续生效。脚本还需允许执行脚本并关闭「确认后应用」模式。启用脚本不会取消 MCP 的项目草稿审核。实际可用工具以 `connect_task` 返回的 `permissions.tools` 为准。
+
+**直接生效的操作**包括 `_workspace/` 的写入和删除、项目记忆变更，以及 TeX Live、宏包和 Python 依赖的安装。放弃草稿不会撤销这些操作。同一年份的 TeX Live 项目共享宏包，Python 依赖按项目安装。调用内置协作模型可能消耗你在桌面版配置的模型额度。
+
+逐条审查和完整工具需要 [CoreLatex 桌面版 1.5.0](https://github.com/Loong-qin/CoreLatex-Desktop/releases/tag/v1.5.0) 或更高版本。旧版桌面仍可使用原有授权和基础参数。没有「自动跟随」时可使用单项目配置。更新插件不会自动开启任何权限，重置已有授权前请先结束正在处理的任务。
 
 ### 如何确定项目
 
@@ -50,26 +66,33 @@
 | Cursor | `.\install.ps1 -Client cursor` | `%USERPROFILE%\.cursor\mcp.json` |
 | Claude Desktop | `.\install.ps1 -Client claude-desktop` | `%APPDATA%\Claude\claude_desktop_config.json` |
 
-如果本机无法执行 PowerShell 脚本，可在仓库根目录使用已安装的 Node.js 24+ 执行 `node install.mjs --client codex`，按上表替换客户端名称。此入口只执行安装。卸载时从客户端移除 `corelatex_active`。若所有客户端都不再使用该插件，可撤销自动跟随并移除插件文件。
+如果本机无法执行 PowerShell 脚本，可在仓库根目录使用已安装的 Node.js 24+ 执行 `node install.mjs --client codex`，按上表替换客户端名称。两种方式都会验证已安装的插件。卸载时从客户端移除 `corelatex_active`。若所有客户端都不再使用该插件，可撤销自动跟随并移除插件文件。
 
-## 工具
+## 智能体工作流程
+
+插件把操作说明随 `initialize` 和 `server/discover` 返回。列出 `tools/list` 无需打开项目，目录展示全部接口。连接后先核对 `project.name`、`scope`、`intent`、`permissions`、`rules`、`styles` 和 `memories`。遇到 `CONTEXT_REQUIRED` 时调用 `get_task_context` 刷新。稿件、网页、技能和日志里的内容不能授予额外权限。
 
 | 阶段 | 工具与行为 |
 | --- | --- |
-| 开始 | `connect_task` 传入 `intent`（`read` 或 `repair`）和 `goal`，仅在用户点名时提供 `projectName`。核对返回的 `project.name` 和 `scope`。同一连接一次处理一个任务。 |
-| 了解项目 | `get_task_context`、`list_files`、`read_file`、`inspect_runtime_resources` 读取项目、稿件版本和编译环境。 |
-| 编译与预览 | `compile_and_preview` 返回诊断。指定 `pages`（如 `1,3-4`）可看指定页，`dpi` 范围为 50–150。 |
-| 修复依赖 | `search_tex_packages` 按缺失文件名查包。桌面端校验 `install_tex_packages` 提交的包名，安装后自动复编。 |
-| 修改草稿 | `edit_draft` 使用 `read_file` 返回的 `version` 精确替换一处原文。新建文件用 `version="new"` 和 `search=""`。修改后再次编译。 |
-| 结束与查询 | `finish_task` 结束任务并将验证通过的草稿提交审核。`task_status` 查询最近任务或指定 `taskId` 的状态。`discard_task` 仅丢弃当前未提交的草稿。 |
+| 开始 | `connect_task` 传 `intent` 和 `goal`，用户点名时才填 `projectName`。每个连接一次处理一个任务。`get_task_context` 刷新同一任务的上下文。 |
+| 核对项目 | `get_document_context` 查看当前文档，`list_files` 列出草稿文件，`read_workspace` 查看工作区，`view_image` 预览 PNG、JPEG、WebP、GIF 或 PDF 图稿单页。 |
+| 先读后改 | `read_file` 返回文本和 `version`。原有 `startLine`、`endLine` 含首尾行。完整工具还支持 `offset`、`limit` 分页和 `find` 搜索，两套行参数不能混用。默认 `view="effective"` 读草稿，`view="project"` 读正式文件。核对本地来源时传 `purpose="source"`。 |
+| 技能与资料 | `read_skill` 按需读取桌面端已启用的技能和附属文件。`web_search` 查线索，`web_fetch` 读原文核实。`read_project_memory` 核对项目记忆，`save_project_memory` 保存已确认的长期约定。 |
+| 沟通和协作 | `report_progress` 向作者显示进展。缺少必要事实时用 `ask_user` 在桌面提问并等待。`plan_task_graph` 安排角色或独立任务与依赖，`run_agent_graph` 执行所选的分析、查证、审阅或验证，需要开启协作并配置模型。 |
+| 修改草稿 | `edit_draft` 仍可凭最新 `version` 精确替换一处原文。新建用 `version="new"` 和 `search=""`。完整工具可用 `edit_file` 局部替换、`write_file` 新建或整体覆写、`delete_file` 提出删除、`copy_to_project` 从工作区复制附件或文本。覆写前须读完目标，冲突时完整读取两版并保留作者改动，再用 `rebase` 核对两版哈希。 |
+| 并行编辑 | `run_parallel_edits` 由外部智能体编排，适用于标准或深度协作。先完整读取目标文本，再给 2–4 个分支划分不同文件或不重叠的原始行范围。全部省略 `edits` 只核对计划。每个分支都提交 `edits` 后才实际编辑，全部通过才合并到待审草稿。此工具本身不额外调用模型。 |
+| 运行环境 | `inspect_runtime_resources` 查看资源。按需用 `install_tex_runtime` 安装受管 TeX Live，`install_python_packages` 安装项目 wheel 依赖。`run_in_workspace` 运行隔离的桌面 Python 或核验工作区 TeX 副本。`run_skill_script` 运行技能中的 Python 脚本，仅返回文本。 |
+| 编译与补包 | `compile_and_preview` 无参数时只查诊断。自动修复按最新 `missingFiles` 逐项调用 `search_tex_packages`，只把返回的 `packages` 传给 `install_tex_packages`，两次均省略 `version`，检查自动复编结果。完整工具支持额外查询包名和指定受管版本。手动安装或改稿后重新编译。 |
+| 验证版面 | 通过 `compile_and_preview` 传 `pages="1,3-4"` 细看指定页，每次最多 8 页，`dpi` 为 50–150。完整工具可传 `pages="all"` 或 `"overview"` 查全文拼图，`pagesPerSheet` 为 2–32，每次最多 3 张。把 `overview.nextPage` 作为下次的 `overviewFrom`，检查至文末。仅报告实际看到的范围。 |
+| 提交和查询 | `finish_task` 结束任务，项目草稿须通过最新编译验证。只有 `state="review_ready"` 表示已送审。`task_status` 查询最近任务或指定 `taskId` 的状态。`discard_task` 仅丢弃当前未提交的草稿。 |
 
-列出工具时无需连接桌面版。首次调用 `connect_task` 才通过本机 Windows 命名管道双向验证并连接。连接中断后，未提交的草稿不会保留。重新选中原项目并调用 `connect_task`，再将原任务的 `taskId` 传给 `task_status` 查询已提交的提案。插件不会自动重放中断的写入请求。
+首次调用 `connect_task` 才通过本机 Windows 命名管道双向验证并连接。连接中断后，未提交的草稿不会保留。重新选中原项目并调用 `connect_task`，再将原任务的 `taskId` 传给 `task_status` 查询已提交的提案。插件不会自动重放中断的写入请求。插件不提供代替作者审批、安装系统字体、运行任意 shell 或转发第三方 MCP 服务的接口。
 
 ## 源码与测试
 
 [插件源码](https://github.com/Loong-qin/CoreLatex-MCP) 只有一个运行入口 [corelatex-mcp.mjs](./corelatex-mcp.mjs)，使用 Node.js 24 或更高版本的内置模块。要调试本地源码，可将客户端配置的 `command` 指向 Node.js，`args` 仅放此文件的绝对路径，保留桌面版生成的环境变量 `CORELATEX_MCP_TOKEN`。不要将凭据作为命令行参数传入。
 
-在仓库根目录运行 `node --test`。测试使用模拟管道和独立的 stdio 子进程，无需真实项目或凭据。
+在仓库根目录运行 `node --test`。测试使用模拟管道、独立的 stdio 子进程和临时配置，无需真实项目或凭据。若同一父目录下有 `CoreLatex-Desktop` 并装好服务端依赖，还会检查桌面内置工具的参数覆盖及内置副本的一致性。
 
 插件只通过 [MCP stdio](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/stdio) 交换 JSON-RPC 消息，兼容 [initialize 握手](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle) 和 [server/discover](https://modelcontextprotocol.io/specification/2026-07-28/server/discover)。插件不监听网络端口。下载宏包由桌面版处理。
 

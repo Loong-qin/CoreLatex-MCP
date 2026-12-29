@@ -1,4 +1,5 @@
 // MIT License, Copyright (c) 2026 the respective CoreLatex copyright holders
+import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import {
   closeSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync,
@@ -248,6 +249,32 @@ export function install(client, env) {
   return { copied, registered, backup: registered && original !== undefined };
 }
 
+// Both CLI entry points verify the installed executable. Never inherit a
+// project credential, follow profile or NODE_OPTIONS into the test process.
+function verifyInstalled(env) {
+  const plugin = join(directory(env.LOCALAPPDATA), 'CoreLatex-MCP', filename);
+  const requests = [
+    { id: 1, method: 'initialize', params: { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'installer', version: '1' } } },
+    { method: 'notifications/initialized' },
+    { id: 2, method: 'tools/list', params: {} },
+  ];
+  const input = requests.map(req => JSON.stringify({ jsonrpc: '2.0', ...req }) + '\n').join('');
+  const child = spawnSync(process.execPath, [plugin], {
+    input, env: { SystemRoot: env.SystemRoot }, encoding: 'utf8', timeout: 10_000, windowsHide: true,
+  });
+  const failure = 'MCP 已安装，但 stdio 自检失败。请检查 Node.js 版本和插件文件。';
+  requireSafe(child.status === 0, failure);
+  let replies;
+  try { replies = child.stdout.trimEnd().split('\n').map(line => JSON.parse(line)); }
+  catch { throw new InstallError(failure); }
+  const info = replies[0]?.result?.serverInfo;
+  const list = replies[1]?.result?.tools;
+  requireSafe(replies.length === 2 && replies[0]?.id === 1 && replies[1]?.id === 2 &&
+    info?.name === 'corelatex-mcp' && /^\d+\.\d+\.\d+$/.test(info.version) && Array.isArray(list) &&
+    ['connect_task', 'compile_and_preview', 'run_parallel_edits', 'finish_task'].every(name => list.some(t => t?.name === name)), failure);
+  return { version: info.version, count: list.length };
+}
+
 if (import.meta.main ?? (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url)) {
   try {
     const args = process.argv.slice(2);
@@ -259,6 +286,8 @@ if (import.meta.main ?? (process.argv[1] && pathToFileURL(process.argv[1]).href 
       const { copied, registered, backup } = install(args[1], process.env);
       console.log(args[1] + ' 的 corelatex_active ' + (copied || registered ? '已安装或更新。' : '已是当前版本。'));
       if (backup) console.log('原配置已在同目录备份为 *.corelatex-*.bak，请妥善保管。');
+      const { version, count } = verifyInstalled(process.env);
+      console.log('CoreLatex MCP ' + version + ' verified, ' + count + ' tools (' + args[1] + ').');
     }
   } catch (error) {
     console.error(error instanceof InstallError ? error.message : '安装失败，请检查文件格式、访问权限和客户端配置后重试。');

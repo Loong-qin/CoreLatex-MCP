@@ -44,19 +44,6 @@ foreach ($candidate in (Get-CoreLatexNodeCandidates | Select-Object -Unique)) {
 }
 if (!$node) { throw 'Install CoreLatex Desktop or a permanent Node.js 24+ runtime first.' }
 
+# The Node entry point also verifies the installed stdio server and tool count.
 & $node (Join-Path $PSScriptRoot 'install.mjs') --client $Client.ToLowerInvariant()
 if ($LASTEXITCODE -ne 0) { throw 'CoreLatex MCP installation failed.' }
-
-# Smoke-test the installed process without opening a project or using a token.
-$plugin = Join-Path $env:LOCALAPPDATA 'CoreLatex-MCP\corelatex-mcp.mjs'
-$frames = @(
-  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","clientInfo":{"name":"installer","version":"1"},"capabilities":{}}}'
-  '{"jsonrpc":"2.0","method":"notifications/initialized"}'
-  '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}'
-)
-$answers = @($frames | & $node $plugin | ForEach-Object { ConvertFrom-Json -InputObject $_ })
-if ($LASTEXITCODE -ne 0 -or $answers.Count -ne 2 -or
-    $answers[0].result.serverInfo.name -ne 'corelatex-mcp' -or
-    'connect_task' -notin $answers[1].result.tools.name) { throw 'CoreLatex MCP stdio self-test failed.' }
-Write-Output ("CoreLatex MCP {0} verified, {1} tools. Client: {2}." -f
-  $answers[0].result.serverInfo.version, $answers[1].result.tools.Count, $Client)

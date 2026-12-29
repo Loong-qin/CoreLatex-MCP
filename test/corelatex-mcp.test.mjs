@@ -9,7 +9,7 @@ import { PassThrough, duplexPair } from 'node:stream';
 import { setImmediate } from 'node:timers/promises';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { serve } from '../corelatex-mcp.mjs';
+import { serve, tools, validateToolArguments } from '../corelatex-mcp.mjs';
 import manifest from '../package.json' with { type: 'json' };
 
 const token = randomBytes(32).toString('hex');
@@ -24,6 +24,54 @@ const initialize = (protocolVersion = version) => request(0, 'initialize', {
 });
 const call = (id, name, args, _meta) => request(id, 'tools/call', { name, arguments: args, _meta });
 const goal = { intent: 'repair', goal: '修复编译错误' };
+const originalTools = [
+  'connect_task', 'get_task_context', 'list_files', 'read_file', 'edit_draft', 'inspect_runtime_resources',
+  'compile_and_preview', 'search_tex_packages', 'install_tex_packages', 'finish_task', 'task_status', 'discard_task',
+];
+const hash = 'e'.repeat(64);
+const section = (id, startLine) => ({
+  id, label: '核对第 ' + startLine + ' 行', task: '核对术语', scope: [{ path: 'main.tex', startLine, endLine: startLine + 1 }],
+});
+const branches = [section('a', 1), section('b', 3)];
+const edit = { path: 'main.tex', search: '旧词', replace: '新词' };
+const graph = {
+  scenario: 'edit', summary: '先核对来源再修改', needsSources: true, sourcePaths: ['_workspace/uploads/source.txt'],
+  tasks: [
+    { taskId: 'source', archetype: 'researcher', objective: '核对来源', readScope: ['_workspace/uploads/source.txt'] },
+    { taskId: 'review', archetype: 'reviewer', objective: '核对术语', readScope: ['main.tex'],
+      dependsOn: [{ taskId: 'source', requires: 'usable_report' }] },
+  ],
+};
+const extendedCalls = [
+  ['get_document_context', {}], ['read_workspace', {}],
+  ['read_file', { path: 'main.tex', view: 'project', purpose: 'source', offset: 1, limit: 20, find: '术语' }],
+  ['view_image', { path: 'figures/chart.pdf', page: 2 }], ['view_image', { path: '_workspace/img.webp' }],
+  ['write_file', { path: '_workspace/plot.py', content: 'print("图")' }],
+  ['write_file', { path: 'main.tex', content: '保留作者修改', rebase: { projectHash: hash, draftHash: 'd'.repeat(64) } }],
+  ['edit_file', { ...edit, baseHash: hash, fixAppliedFor: 'F-1' }],
+  ['delete_file', { path: 'figures/old.pdf' }],
+  ['copy_to_project', { workspacePath: '_workspace/new.pdf', targetPath: 'figures/new.pdf' }],
+  ['run_parallel_edits', { tasks: branches }],
+  ['run_parallel_edits', { tasks: branches.map((b, i) => ({ ...b, edits: [{ ...edit, search: '旧词' + i }] })) }],
+  ['run_in_workspace', { command: 'python plot.py' }], ['run_in_workspace', { workspaceTex: 'check.tex' }],
+  ['install_tex_runtime', { version: '2024' }], ['search_tex_packages', {}],
+  ['search_tex_packages', { query: 'blindtext.sty', version: 'system' }],
+  ['install_tex_packages', { packages: ['blindtext'], version: '2024' }],
+  ['install_python_packages', { packages: ['seaborn==0.13.2', 'numpy'] }],
+  ['read_skill', { name: 'writer', file: 'style.md, shared/, ../other/core/use.md' }],
+  ['run_skill_script', { skill: 'writer', script: 'scripts/check.py', args: '--help' }],
+  ['web_search', { query: 'LaTeX', max_results: 5 }], ['web_fetch', { url: 'https://example.org/paper' }],
+  ['read_project_memory', { category: 'terminology', query: '核对' }],
+  ['save_project_memory', { category: 'fact', title: '结论', content: '已确认内容', pinned: false }],
+  ['save_project_memory', { action: 'upsert', id: 1, pinned: true }],
+  ['save_project_memory', { action: 'delete', id: 1 }],
+  ['plan_task_graph', { scenario: 'diagnose', summary: '检查诊断', agents: ['analyst'], assignments: { analyst: '查看首个错误' } }],
+  ['plan_task_graph', graph], ['run_agent_graph', { phase: 'analysis' }],
+  ['report_progress', { summary: '正在核对编译结果' }], ['ask_user', { question: '使用哪个术语？', options: ['甲', '乙'] }],
+  ['compile_and_preview', { pages: 'all', pagesPerSheet: 6, overviewFrom: 7 }],
+  ['compile_and_preview', { pages: 'overview' }], ['compile_and_preview', { overviewFrom: 13 }],
+];
+const allNames = [...new Set([...originalTools, ...extendedCalls.map(([name]) => name)])];
 const encode = message => JSON.stringify(message) + '\n';
 const failure = reply => {
   assert.equal(reply.result.isError, true);
@@ -135,13 +183,13 @@ test('the standalone file negotiates legacy stdio and exits on EOF, with no non-
   assert.equal(init.result.protocolVersion, version);
   assert.equal(init.result.serverInfo.version, manifest.version);
   assert.deepEqual(init.result.capabilities, { tools: {} });
-  assert.match(init.result.instructions, /finish_task/);
+  for (const marker of ['permissions', 'compile_and_preview', 'missingFiles', 'finish_task', 'review_ready', '逐条', 'run_agent_graph', 'ask_user']) {
+    assert.ok(init.result.instructions.includes(marker), marker);
+  }
   assert.deepEqual(ping.result, {});
   assert.equal(failure(error), 'INVALID_TOKEN');
-  assert.deepEqual(list.result.tools.map(t => t.name), [
-    'connect_task', 'get_task_context', 'list_files', 'read_file', 'edit_draft', 'inspect_runtime_resources',
-    'compile_and_preview', 'search_tex_packages', 'install_tex_packages', 'finish_task', 'task_status', 'discard_task',
-  ]);
+  assert.equal(allNames.length, 33);
+  assert.deepEqual(list.result.tools.map(t => t.name), allNames);
   assert.ok(list.result.tools.every(t => t.inputSchema.type === 'object' && t.inputSchema.additionalProperties === false));
 });
 
@@ -156,7 +204,7 @@ test('modern metadata works without initialize and is checked on every request',
   assert.ok(result.supportedVersions.includes(metadata['io.modelcontextprotocol/protocolVersion']));
   assert.equal((await c.next()).error.code, -32022);
   assert.equal((await c.next()).error.code, -32602);
-  assert.equal((await c.next()).result.tools.length, 12);
+  assert.deepEqual((await c.next()).result.tools.map(t => t.name), allNames);
   assert.equal(c.pipes.length, 0);
   await handshake(c, 5, metadata);
 });
@@ -179,7 +227,7 @@ test('rejects malformed requests and unsupported actions without opening a pipe'
     ['edit_draft', { path: 'a.tex', search: 'a', replace: 'b', version: 'new' }],
     ['install_tex_packages', { packages: [] }], ['install_tex_packages', { packages: [null] }],
     ['install_tex_packages', { packages: Array(31).fill('a') }], ['compile_and_preview', { pages: '1'.repeat(201) }],
-    ['compile_and_preview', { dpi: 200 }], ['compile_and_preview', { pages: 'all' }],
+    ['compile_and_preview', { dpi: 200 }], ['compile_and_preview', { pages: 'invalid' }],
     ['finish_task', { summary: '   ' }], ['task_status', { projectId: 'other' }],
   ];
   for (const [name, args] of invalid) {
@@ -188,6 +236,158 @@ test('rejects malformed requests and unsupported actions without opening a pipe'
   }
   c.send(call(6, 'list_files'));
   assert.equal(failure(await c.next()), 'CONNECT_REQUIRED');
+  assert.equal(c.pipes.length, 0);
+});
+
+test('tools/list declares closed input schemas, matching every tested argument and role', async t => {
+  const c = client(t);
+  await c.init();
+  c.send(request(1, 'tools/list'));
+  const list = (await c.next()).result.tools;
+  assert.deepEqual(list, tools);
+  const check = schema => {
+    if (schema.type === 'array') return check(schema.items);
+    if (schema.type !== 'object') return;
+    assert.equal(schema.additionalProperties, false);
+    assert.ok(schema.required.every(k => Object.hasOwn(schema.properties, k)));
+    Object.values(schema.properties).forEach(check);
+  };
+  const originals = {
+    connect_task: ['intent', 'goal', 'projectName'], read_file: ['path', 'startLine', 'endLine'],
+    edit_draft: ['path', 'search', 'replace', 'version'], compile_and_preview: ['pages', 'dpi'],
+    search_tex_packages: ['query'], install_tex_packages: ['packages'], finish_task: ['summary'], task_status: ['taskId'],
+  };
+  for (const { name, inputSchema, description } of list) {
+    const parameters = new Set(originals[name] ?? []);
+    for (const [tool, args] of extendedCalls) if (tool === name) Object.keys(args).forEach(key => parameters.add(key));
+    assert.deepEqual(new Set(Object.keys(inputSchema.properties)), parameters, name);
+    assert.ok(description.trim().length > 0);
+    check(inputSchema);
+  }
+  const fields = name => list.find(t => t.name === name).inputSchema.properties;
+  const plan = fields('plan_task_graph');
+  assert.deepEqual(Object.keys(plan.assignments.properties), ['analyst', 'researcher', 'reviewer', 'verifier']);
+  assert.deepEqual(Object.keys(plan.tasks.items.properties), ['taskId', 'archetype', 'objective', 'readScope', 'dependsOn']);
+  assert.deepEqual(plan.tasks.items.properties.dependsOn.items.required, ['taskId', 'requires']);
+  const parallel = fields('run_parallel_edits').tasks.items;
+  assert.deepEqual(parallel.required, ['id', 'task', 'scope']);
+  assert.deepEqual(parallel.properties.edits.items.required, ['path', 'search', 'replace']);
+  assert.deepEqual(fields('write_file').rebase.required, ['projectHash', 'draftHash']);
+  assert.equal(c.pipes.length, 0);
+});
+
+test('forwards every extended tool and preserves permissions, workflow and native images', async t => {
+  const c = client(t);
+  await c.init();
+  const p = await handshake(c, 1, undefined, goal, {
+    taskId: 'task-1', workflow: ['先读后改', '编译验证', '逐条审核'],
+    permissions: { mode: 'repair', extended: true, tools: allNames, web: true, scripts: true },
+  });
+  const images = [
+    { mediaType: 'image/webp', imageBase64: 'UklGRg==' }, { mediaType: 'image/gif', imageBase64: 'R0lGODlh' },
+    { mediaType: 'image/png', imageBase64: 'iVBORw0KGgo=' }, { mediaType: 'image/jpeg', imageBase64: '/9j/2Q==' },
+  ];
+  for (const [index, [name, args]] of extendedCalls.entries()) {
+    const id = index + 2;
+    assert.equal(validateToolArguments(name, args), undefined, name);
+    c.send(call(id, name, args));
+    assert.deepEqual(await p.read(), { id, tool: name, args });
+    const preview = name === 'view_image' || name === 'compile_and_preview';
+    const result = name === 'compile_and_preview' ? { overview: { nextPage: 17 } } : { tool: name };
+    p.send({ id, result, images: preview ? images : undefined });
+    const r = (await c.next()).result;
+    assert.equal(r.isError, false);
+    assert.deepEqual(r.structuredContent, result);
+    assert.deepEqual(JSON.parse(r.content[0].text), result);
+    assert.deepEqual(r.content.slice(1), preview ? images.map(i => ({ type: 'image', mimeType: i.mediaType, data: i.imageBase64 })) : []);
+  }
+  assert.equal(c.pipes.length, 1);
+});
+
+test('prevents silent loss of expanded arguments on older desktops and refreshes on the next task', async t => {
+  const c = client(t);
+  await c.init();
+  const p = await handshake(c);
+  for (const [name, args] of extendedCalls.filter(([name]) => originalTools.includes(name))) {
+    c.send(call(2, name, args));
+    assert.equal(failure(await c.next()), 'DESKTOP_UPDATE_REQUIRED');
+  }
+  const read = { path: 'main.tex', startLine: 1, endLine: 2 };
+  for (const [id, tool, args, result] of [
+    [2, 'read_file', read, { version: hash }],
+    [3, 'finish_task', { summary: '完成' }, { state: 'completed' }],
+    [4, 'connect_task', goal, { permissions: { extended: true } }],
+    [5, 'read_file', { path: 'main.tex', view: 'project' }, { version: hash }],
+  ]) {
+    c.send(call(id, tool, args));
+    assert.deepEqual(await p.read(), { id, tool, args });
+    p.send({ id, result });
+    assert.deepEqual((await c.next()).result.structuredContent, result);
+  }
+});
+
+test('rejects undeclared nested fields, unsafe paths and ambiguous requests before opening the desktop', async t => {
+  const c = client(t);
+  await c.init();
+  const [a, b] = branches;
+  const invalid = [
+    ['read_file', { path: 'main.tex', find: 'a\nb' }], ['read_file', { path: 'main.tex', view: 'unchecked' }],
+    ['read_file', { path: 'main.tex', offset: 3, endLine: 4 }], ['read_file', { path: 'main.tex', limit: 0 }],
+    ['write_file', { path: 'a.tex', content: '', rebase: { draftHash: hash } }],
+    ['write_file', { path: 'a.tex', content: '', rebase: { draftHash: hash, projectHash: hash, grant: 'admin' } }],
+    ['write_file', { path: 'a.tex', content: '', rebase: { draftHash: 'x', projectHash: hash } }],
+    ['write_file', { path: '_workspace/a.tex', content: '', rebase: { draftHash: hash, projectHash: hash } }],
+    ['edit_file', { ...edit, search: '' }], ['edit_file', { ...edit, fixAppliedFor: 'F1' }],
+    ['edit_file', { ...edit, replace: '\ud800' }], ['delete_file', { path: 'figures/NUL.pdf' }],
+    ['copy_to_project', { workspacePath: '../main.tex', targetPath: 'a.tex' }],
+    ['copy_to_project', { workspacePath: 'a.pdf', targetPath: 'folder/.hidden/a.pdf' }],
+    ['run_in_workspace', {}], ['run_in_workspace', { command: 'cmd.exe' }],
+    ['run_in_workspace', { command: 'python plot.py', workspaceTex: 'a.tex' }],
+    ['run_in_workspace', { workspaceTex: '../a.tex' }], ['run_in_workspace', { workspaceTex: 'a.txt' }],
+    ['view_image', { path: 'a.pdf', page: 0 }], ['view_image', { path: 'a.pdf', page: 2147483648 }],
+    ['install_python_packages', { packages: ['https://example.org/pkg.whl'] }],
+    ['install_python_packages', { packages: ['pypi>=1'] }], ['install_tex_packages', { packages: ['a b'] }],
+    ['install_tex_runtime', { version: '2099' }], ['search_tex_packages', { version: '2025/..' }],
+    ['run_skill_script', { skill: '../other', script: 'helper.py' }],
+    ['run_skill_script', { skill: 'ok', script: '../helper.py' }], ['run_skill_script', { skill: 'ok', script: 'run.cmd' }],
+    ['read_skill', { name: 'ok', file: 'a.md,../../x/y.md' }], ['read_skill', { name: 'ok', file: '../other/../x' }],
+    ['web_fetch', { url: 'file:///etc/' }], ['web_fetch', { url: 'https://user:pass@example.org/' }],
+    ['web_search', { query: 'x', max_results: 11 }], ['save_project_memory', { action: 'delete' }],
+    ['save_project_memory', { action: 'delete', id: 1, pinned: false }], ['save_project_memory', { id: 1 }],
+    ['save_project_memory', { title: 'only' }], ['save_project_memory', { id: 3, pinned: 'true' }],
+    ['save_project_memory', { id: 0, content: 'x' }], ['save_project_memory', { id: 1, content: 'x'.repeat(2001) }],
+    ['compile_and_preview', { pages: '1-2', overviewFrom: 2 }], ['compile_and_preview', { pagesPerSheet: 1 }],
+    ['compile_and_preview', { pagesPerSheet: 33 }], ['compile_and_preview', { pages: 'all', overviewFrom: 0 }],
+    ['run_agent_graph', { phase: 'edit' }], ['report_progress', { summary: '' }],
+    ['ask_user', { question: '选择', options: Array(11).fill('x') }], ['ask_user', { question: '选择', options: [{}] }],
+    ...[
+      [a], [a, a], [a, { ...b, id: ' b ' }], [a, { ...b, edits: [edit] }],
+      [a, { ...b, scope: [{ path: '_workspace/note.tex' }] }],
+      [a, { ...b, scope: [{ path: 'MAIN.TEX', startLine: 2, endLine: 3 }] }],
+      [a, { ...b, scope: [{ path: 'main.tex', startLine: 3 }] }],
+      [a, { ...b, scope: [{ path: 'b.tex', ['__proto__']: {} }] }],
+      [a, { ...b, scope: [{ path: '../b.tex' }] }],
+      [{ ...a, edits: [edit] }, { ...b, edits: [{ ...edit, path: 'other.tex' }] }],
+      [{ ...a, edits: [edit] }, { ...b, edits: [{ ...edit, grant: true }] }],
+      [{ ...a, edits: [edit] }, { ...b, edits: [{ ...edit, search: '' }] }],
+    ].map(tasks => ['run_parallel_edits', { tasks }]),
+    ...[
+      { agents: ['analyst', 'analyst'] }, { assignments: { writer: 'x' } }, { needsSources: 1 },
+      { tasks: graph.tasks, agents: [] }, { tasks: graph.tasks, assignments: {} },
+      { sourcePaths: ['../a.tex'] }, { tasks: [{ ...graph.tasks[0], writeScope: ['a.tex'] }] },
+      { tasks: [{ ...graph.tasks[0], readScope: ['C:/outside'] }] }, { tasks: [graph.tasks[1]] },
+      { tasks: [{ ...graph.tasks[0], dependsOn: [{ taskId: 'review', requires: 'pass' }] }, graph.tasks[1]] },
+      { tasks: [graph.tasks[0], { ...graph.tasks[1], dependsOn: [{ taskId: 'source', requires: 'pass', token }] }] },
+    ].map(args => ['plan_task_graph', { scenario: 'edit', summary: '核对', ...args }]),
+  ];
+  for (const [name, args] of invalid) {
+    c.send(call(1, name, args));
+    assert.equal(failure(await c.next()), 'INVALID_ARGUMENTS', name);
+  }
+  for (const name of ['install_font', 'apply_changes', 'mcp__other__tool']) {
+    c.send(call(1, name, {}));
+    assert.equal((await c.next()).error.code, -32602);
+  }
   assert.equal(c.pipes.length, 0);
 });
 
