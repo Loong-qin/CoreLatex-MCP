@@ -51,7 +51,9 @@ test('desktop-mode getToolDefinitions has full MCP coverage down to nested optio
   const lifecycle = ['connect_task', 'get_task_context', 'edit_draft', 'finish_task', 'task_status', 'discard_task'];
   const schemas = new Map(tools.map(t => [t.name, t.inputSchema]));
   assert.ok(!schemas.has('install_font'));
-  assert.deepEqual(new Set(schemas.keys()), new Set([...desktop.map(d => d.name), ...coordinator, ...lifecycle]));
+  // The stdio client alone resolves the local source. Desktop never gets its path.
+  assert.ok(!desktop.some(d => d.name === 'import_asset'));
+  assert.deepEqual(new Set(schemas.keys()), new Set([...desktop.map(d => d.name), ...coordinator, ...lifecycle, 'import_asset']));
   for (const { name, parameters } of desktop) compareSchema(name, schemas.get(name), parameters);
 });
 

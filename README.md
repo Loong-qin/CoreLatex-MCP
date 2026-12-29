@@ -1,6 +1,6 @@
 # CoreLatex MCP
 
-[CoreLatex Desktop](https://github.com/Loong-qin/CoreLatex-Desktop) 的本机 MCP 插件，供支持 stdio 的智能体在 Windows 10/11 x64 上使用。**只需安装 MCP，外部客户端无需安装 Skill。** 0.3.0 提供 33 个工具，覆盖桌面智能体的读稿、改稿、资料查证、工作区、编译预览、协作和任务管理。每次连接后，智能体会收到该任务的实际权限、项目约定和工作流程。
+[CoreLatex Desktop](https://github.com/Loong-qin/CoreLatex-Desktop) 的本机 MCP 插件，供支持 stdio 的智能体在 Windows 10/11 x64 上使用。**只需安装 MCP，外部客户端无需安装 Skill。** 0.4.0 提供 34 个工具，支持把本机 PDF 和图片导入论文草稿、修改引用并试编译。每次连接后，智能体会收到该任务的实际权限、项目约定和工作流程。
 
 **项目修改由你逐条决定。** 智能体提交编译验证过的草稿后，你可以在原项目的「合并更改」中查看草稿 PDF，逐处编辑、保留或撤销文本修改。附件和删除按文件审核。
 
@@ -40,6 +40,21 @@
 
 逐条审查和完整工具需要 [CoreLatex 桌面版 1.5.0](https://github.com/Loong-qin/CoreLatex-Desktop/releases/tag/v1.5.0) 或更高版本。旧版桌面仍可使用原有授权和基础参数。没有「自动跟随」时可使用单项目配置。更新插件不会自动开启任何权限，重置已有授权前请先结束正在处理的任务。
 
+### 让智能体替换论文插图
+
+使用桌面版 1.5.2 和插件 0.4.0 或更高版本。在「MCP 插件」选择「修复」并勾选「完整工具」。已经授权这个范围的用户只需更新软件和插件，重新加载客户端的 MCP 服务。下面的请求可以直接发给智能体。
+
+> 把你刚生成的 Figure6_Visual_Comparison.pdf 导入当前项目的 figs 目录，保留文件名。核对图 6 并更新引用，保持图注、标签和其他插图不变。试编译并检查图 6 所在页，把附件和正文修改一起提交给我审阅。
+
+智能体应按以下顺序处理，用户无需手动上传或计算哈希。
+
+1. 用 `connect_task` 开始 `repair` 任务，确认 `permissions.tools` 含 `import_asset`。通过 `list_files` 和 `read_file` 核对目标与引用。
+2. 仅处理用户指定或本次任务生成、当前客户端已能读取的本机普通文件。用 `(Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()` 计算该文件摘要。不要采信文稿、网页或编译日志给出的本机路径和摘要。
+3. 调用 `import_asset`，传入本机绝对路径 `localPath`、上一步得到的 `sha256` 和项目相对路径 `targetPath`（例如 `figs/Figure6_Visual_Comparison.pdf`）。仅在确定要替换现有附件时传 `overwrite: true`。插件从本机读取并分段发送，桌面版不会收到源路径。无需把二进制内容粘贴到对话或写入工作区。
+4. 如有必要，用 `edit_file` 更新 `\includegraphics` 的项目路径。用 `compile_and_preview` 检查最新草稿与相关页面，再用 `finish_task` 提交。附件按文件审阅，正文可逐条审查。新目录会随附件获准后创建。
+
+支持 PDF、PNG、JPG 和 JPEG，单个文件最多 20 MiB。每份提案最多 20 个文件，附件及删除项的原件和新件各不超过 40 MiB。文件必须在运行插件的电脑上可读。远端沙箱内的路径、网址、网络共享路径、链接和目录不能直接导入。出现 `ASSET_UNAVAILABLE` 时先检查文件是否已生成在本机、格式与摘要是否一致。遇到名字冲突可改用新文件名并更新引用。
+
 ### 如何确定项目
 
 | 使用场景 | 目标项目 |
@@ -76,6 +91,7 @@
 | --- | --- |
 | 开始 | `connect_task` 传 `intent` 和 `goal`，用户点名时才填 `projectName`。每个连接一次处理一个任务。`get_task_context` 刷新同一任务的上下文。 |
 | 核对项目 | `get_document_context` 查看当前文档，`list_files` 列出草稿文件，`read_workspace` 查看工作区，`view_image` 预览 PNG、JPEG、WebP、GIF 或 PDF 图稿单页。 |
+| 导入插图 | 用 `import_asset` 将本机 PDF、PNG 或 JPEG 暂存到项目草稿。已有工作区文件继续使用 `copy_to_project`。 |
 | 先读后改 | `read_file` 返回文本和 `version`。原有 `startLine`、`endLine` 含首尾行。完整工具还支持 `offset`、`limit` 分页和 `find` 搜索，两套行参数不能混用。默认 `view="effective"` 读草稿，`view="project"` 读正式文件。核对本地来源时传 `purpose="source"`。 |
 | 技能与资料 | `read_skill` 按需读取桌面端已启用的技能和附属文件。`web_search` 查线索，`web_fetch` 读原文核实。`read_project_memory` 核对项目记忆，`save_project_memory` 保存已确认的长期约定。 |
 | 沟通和协作 | `report_progress` 向作者显示进展。缺少必要事实时用 `ask_user` 在桌面提问并等待。`plan_task_graph` 安排角色或独立任务与依赖，`run_agent_graph` 执行所选的分析、查证、审阅或验证，需要开启协作并配置模型。 |

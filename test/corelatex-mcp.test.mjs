@@ -29,6 +29,7 @@ const originalTools = [
   'compile_and_preview', 'search_tex_packages', 'install_tex_packages', 'finish_task', 'task_status', 'discard_task',
 ];
 const hash = 'e'.repeat(64);
+const asset = { localPath: path.join(os.tmpdir(), 'private.pdf'), sha256: hash, targetPath: 'figures/chart.pdf' };
 const section = (id, startLine) => ({
   id, label: '核对第 ' + startLine + ' 行', task: '核对术语', scope: [{ path: 'main.tex', startLine, endLine: startLine + 1 }],
 });
@@ -51,6 +52,7 @@ const extendedCalls = [
   ['edit_file', { ...edit, baseHash: hash, fixAppliedFor: 'F-1' }],
   ['delete_file', { path: 'figures/old.pdf' }],
   ['copy_to_project', { workspacePath: '_workspace/new.pdf', targetPath: 'figures/new.pdf' }],
+  ['import_asset', { ...asset, overwrite: true }],
   ['run_parallel_edits', { tasks: branches }],
   ['run_parallel_edits', { tasks: branches.map((b, i) => ({ ...b, edits: [{ ...edit, search: '旧词' + i }] })) }],
   ['run_in_workspace', { command: 'python plot.py' }], ['run_in_workspace', { workspaceTex: 'check.tex' }],
@@ -183,12 +185,13 @@ test('the standalone file negotiates legacy stdio and exits on EOF, with no non-
   assert.equal(init.result.protocolVersion, version);
   assert.equal(init.result.serverInfo.version, manifest.version);
   assert.deepEqual(init.result.capabilities, { tools: {} });
-  for (const marker of ['permissions', 'compile_and_preview', 'missingFiles', 'finish_task', 'review_ready', '逐条', 'run_agent_graph', 'ask_user']) {
+  for (const marker of ['permissions', 'compile_and_preview', 'missingFiles', 'finish_task', 'review_ready', '逐条',
+    'run_agent_graph', 'ask_user', 'import_asset', 'Get-FileHash', 'ToLowerInvariant', 'Base64']) {
     assert.ok(init.result.instructions.includes(marker), marker);
   }
   assert.deepEqual(ping.result, {});
   assert.equal(failure(error), 'INVALID_TOKEN');
-  assert.equal(allNames.length, 33);
+  assert.equal(allNames.length, 34);
   assert.deepEqual(list.result.tools.map(t => t.name), allNames);
   assert.ok(list.result.tools.every(t => t.inputSchema.type === 'object' && t.inputSchema.additionalProperties === false));
 });
@@ -273,10 +276,14 @@ test('tools/list declares closed input schemas, matching every tested argument a
   assert.deepEqual(parallel.required, ['id', 'task', 'scope']);
   assert.deepEqual(parallel.properties.edits.items.required, ['path', 'search', 'replace']);
   assert.deepEqual(fields('write_file').rebase.required, ['projectHash', 'draftHash']);
+  const upload = list.find(t => t.name === 'import_asset');
+  assert.deepEqual(upload.inputSchema.required, ['localPath', 'sha256', 'targetPath']);
+  assert.equal(upload.annotations.readOnlyHint, false);
+  assert.ok(!list.some(t => t.name === 'import_asset_chunk'));
   assert.equal(c.pipes.length, 0);
 });
 
-test('forwards every extended tool and preserves permissions, workflow and native images', async t => {
+test('forwards extended desktop tools and preserves permissions, workflow and native images', async t => {
   const c = client(t);
   await c.init();
   const p = await handshake(c, 1, undefined, goal, {
@@ -287,7 +294,7 @@ test('forwards every extended tool and preserves permissions, workflow and nativ
     { mediaType: 'image/webp', imageBase64: 'UklGRg==' }, { mediaType: 'image/gif', imageBase64: 'R0lGODlh' },
     { mediaType: 'image/png', imageBase64: 'iVBORw0KGgo=' }, { mediaType: 'image/jpeg', imageBase64: '/9j/2Q==' },
   ];
-  for (const [index, [name, args]] of extendedCalls.entries()) {
+  for (const [index, [name, args]] of extendedCalls.filter(([name]) => name !== 'import_asset').entries()) {
     const id = index + 2;
     assert.equal(validateToolArguments(name, args), undefined, name);
     c.send(call(id, name, args));
@@ -384,7 +391,7 @@ test('rejects undeclared nested fields, unsafe paths and ambiguous requests befo
     c.send(call(1, name, args));
     assert.equal(failure(await c.next()), 'INVALID_ARGUMENTS', name);
   }
-  for (const name of ['install_font', 'apply_changes', 'mcp__other__tool']) {
+  for (const name of ['install_font', 'apply_changes', 'mcp__other__tool', 'import_asset_chunk']) {
     c.send(call(1, name, {}));
     assert.equal((await c.next()).error.code, -32602);
   }
@@ -396,6 +403,321 @@ test('legacy March 2025 batches contain replies only for requests', async t => {
   assert.equal((await c.init('2025-03-26')).protocolVersion, '2025-03-26');
   c.send([request(undefined, 'notifications/ignored'), call(2, 'list_files'), request(3, 'ping')]);
   assert.deepEqual((await c.next()).map(r => r.id).sort(), [2, 3]);
+});
+
+const uploadId = 'a'.repeat(32);
+const chunkSize = 512 * 1024;
+const importContext = { taskId: 'task-1', permissions: { mode: 'repair', extended: true, tools: allNames } };
+const digest = bytes => createHash('sha256').update(bytes).digest('hex');
+const pdf = Buffer.from('%PDF-1.4\nprivate-local-data\n%%EOF\n');
+
+function assetFolder(t) {
+  const dir = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), 'corelatex-import-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+async function beginImport(c, p, args, id = 2) {
+  const { localPath, ...metadata } = args;
+  c.send(call('import', 'import_asset', args));
+  assert.deepEqual(await p.read(), { id, tool: 'import_asset', args: metadata });
+  p.send({ id, result: { uploadId } });
+}
+
+test('import_asset accepts only a local absolute source, matching project destination and lowercase digest', () => {
+  const issue = change => validateToolArguments('import_asset', { ...asset, ...change });
+  assert.equal(issue({}), undefined);
+  assert.equal(issue({ localPath: path.join(os.tmpdir(), 'A 中文.JPEG'), targetPath: 'fig/A.jpg', overwrite: false }), undefined);
+  for (const localPath of ['note.pdf', '../note.pdf', 'C:note.pdf', '\\note.pdf', '\\\\host\\share\\note.pdf',
+    '\\\\?\\C:\\note.pdf', '\\\\.\\pipe\\note.pdf', '//host/share/note.pdf', 'file:///note.pdf', 'https://host/note.pdf',
+    ...['../note.pdf', './note.pdf', 'dir//note.pdf', 'drive:note.pdf', 'other.pdf:stream.pdf', 'aux.PDF', 'NUL .pdf',
+      'CONOUT$.pdf', 'LPT¹.pdf', 'bad./note.pdf', 'bad /note.pdf', 'foo*.pdf', 'bad\n.pdf', 'a.exe', 'a.jpg']
+      .map(file => os.tmpdir() + path.sep + file)]) {
+    assert.ok(issue({ localPath }), localPath);
+  }
+  for (const targetPath of ['a.txt', 'a.png', 'sub//a.pdf', 'sub\\a.pdf', '/a.pdf', 'C:/a.pdf', '../a.pdf',
+    'hidden/.file.pdf', '_workSPACE/test.pdf', 'figures/_workspace/a.pdf', 'fig /a.pdf', ' a.pdf', 'conin$.pdf',
+    'AUX .pdf', 'Com².pdf', 'a.pdf:stream.pdf', '图'.repeat(85) + '.pdf']) assert.ok(issue({ targetPath }), targetPath);
+  for (const change of [{ sha256: hash.toUpperCase() }, { sha256: 'f'.repeat(63) }, { sha256: '' }, { hash },
+    { overwrite: 'true' }, { uploadId }, { dataBase64: 'AAAA' }, { offset: 0 }]) assert.ok(issue(change));
+  for (const ext of ['gif', 'webp', 'svg', 'tex', 'eps', 'zip']) {
+    assert.ok(issue({ localPath: asset.localPath + '.' + ext, targetPath: 'fig.' + ext }));
+  }
+});
+
+test('requires Desktop support and the current repair grant before starting an upload', async t => {
+  for (const [intent, permissions, code] of [
+    ['repair', undefined, 'DESKTOP_UPDATE_REQUIRED'],
+    ['repair', { extended: true, tools: allNames.filter(name => name !== 'import_asset') }, 'DESKTOP_UPDATE_REQUIRED'],
+    ['repair', { extended: false, tools: allNames }, 'EXTENDED_REQUIRED'],
+    ['repair', { mode: 'read', tools: allNames }, 'READ_ONLY'],
+    ['read', { extended: true, tools: allNames }, 'READ_ONLY'],
+  ]) {
+    const c = client(t);
+    await c.init();
+    const p = await handshake(c, 1, undefined, { ...goal, intent }, permissions && { taskId: 'task-1', permissions });
+    c.send(call(2, 'import_asset', asset), call(3, 'list_files'));
+    const denial = await c.next();
+    assert.equal(failure(denial), code);
+    assert.match(denial.result.content[0].text, /1\.5\.2.*完整工具.*repair/);
+    assert.deepEqual(await p.read(), { id: 2, tool: 'list_files', args: {} });
+    p.send({ id: 2, result: { files: [] } });
+    assert.equal((await c.next()).id, 3);
+  }
+});
+
+test('never uses stale import permission after refresh, task end or a failed project switch', async t => {
+  const c = client(t);
+  await c.init();
+  const p = await handshake(c, 1, undefined, goal, importContext);
+  for (const [id, name, args, response, denial] of [
+    [2, 'get_task_context', {}, { result: { taskId: 'task-1', permissions: { tools: [] } } }, 'DESKTOP_UPDATE_REQUIRED'],
+    [3, 'finish_task', { summary: '结束' }, { result: { state: 'completed' } }, 'CONNECT_REQUIRED'],
+    [4, 'connect_task', goal, { result: { ...importContext, taskId: 'task-2' } }],
+    [5, 'connect_task', { ...goal, projectName: '其他项目' }, { error: { code: 'TASK_ACTIVE', message: '已有任务' } }, 'CONNECT_REQUIRED'],
+  ]) {
+    c.send(call(id, name, args));
+    if (denial) c.send(call('import', 'import_asset', asset));
+    assert.deepEqual(await p.read(), { id, tool: name, args });
+    p.send({ id, ...response });
+    assert.equal((await c.next()).id, id);
+    if (denial) assert.equal(failure(await c.next()), denial);
+  }
+});
+
+test('cancelling a queued project switch cannot send an import to the old project', async t => {
+  const c = client(t);
+  await c.init();
+  const p = await handshake(c, 1, undefined, goal, importContext);
+  c.send(call(2, 'list_files'), call(3, 'connect_task', { ...goal, projectName: '下一篇论文' }),
+    call(4, 'import_asset', asset), request(undefined, 'notifications/cancelled', { requestId: 3 }));
+  assert.deepEqual(await p.read(), { id: 2, tool: 'list_files', args: {} });
+  p.send({ id: 2, result: { files: [] } });
+  assert.equal((await c.next()).id, 2);
+  assert.equal(failure(await c.next()), 'CONNECT_REQUIRED');
+  assert.equal(p.socket.destroyed, false);
+});
+
+test('transfers a verified 20 MiB snapshot in ordered private chunks only after authorization', async t => {
+  const c = client(t);
+  await c.init();
+  const p = await handshake(c, 1, undefined, goal, importContext);
+  const bytes = Buffer.alloc(20 * 1024 * 1024, 65);
+  bytes.write('%PDF-1.7\n');
+  bytes.write('%%EOF', bytes.length - 5);
+  const args = { ...asset, localPath: path.join(assetFolder(t), '私人 图稿.PDF'), sha256: digest(bytes), overwrite: true };
+  c.send(call('import', 'import_asset', args), call('next', 'list_files'));
+  const first = await p.read();
+  assert.deepEqual(first, { id: 2, tool: 'import_asset', args: { targetPath: args.targetPath, sha256: args.sha256, overwrite: true } });
+  // A pre-authorization file read would fail. Replacing it mid-transfer must
+  // not change any bytes that reach Desktop.
+  fs.writeFileSync(args.localPath, bytes);
+  p.send({ id: 2, result: { uploadId } });
+  const receipt = { path: args.targetPath, bytes: bytes.length, sha256: args.sha256, staged: true,
+    changed: true, pendingFiles: 1, scope: 'project', applied: false, nextAction: 'compile_and_preview' };
+  let id = 3;
+  for (let offset = 0; offset < bytes.length; offset += chunkSize, id++) {
+    const frame = await p.read();
+    const { dataBase64, ...metadata } = frame.args;
+    assert.deepEqual({ ...frame, args: metadata }, { id, tool: 'import_asset_chunk', args: { uploadId, offset, total: bytes.length } });
+    assert.ok(dataBase64 === bytes.subarray(offset, offset + chunkSize).toString('base64'));
+    assert.ok(Buffer.byteLength(encode(frame)) < 4 * 1024 * 1024);
+    if (!offset) fs.writeFileSync(args.localPath, pdf);
+    const received = offset + chunkSize;
+    p.send({ id, result: received === bytes.length
+      ? { ...receipt, localPath: args.localPath, dataBase64, uploadId, token, unrelatedHash: hash } : { received } });
+  }
+  const uploaded = await c.next();
+  assert.equal(uploaded.id, 'import');
+  assert.deepEqual(uploaded.result.structuredContent, receipt);
+  assert.deepEqual(uploaded.result.content, [{ type: 'text', text: JSON.stringify(receipt) }]);
+  assert.deepEqual(await p.read(), { id, tool: 'list_files', args: {} });
+  p.send({ id, result: { files: [] } });
+  assert.equal((await c.next()).id, 'next');
+  assert.equal(c.pipes.length, 1);
+});
+
+test('supports PNG, JPEG aliases, a short tail and a truthful unchanged receipt on modern stdio', async t => {
+  const c = client(t);
+  const p = await handshake(c, 1, metadata, goal, importContext);
+  const dir = assetFolder(t);
+  let id = 2;
+  for (const [ext, target, bytes] of [
+    ['PNG', 'a.png', Buffer.from('89504e470d0a1a0a00000000', 'hex')],
+    ['jpg', 'b.JPEG', Buffer.concat([Buffer.from('ffd8ff', 'hex'), Buffer.alloc(chunkSize), Buffer.from('ffd9', 'hex')])],
+  ]) {
+    const args = { localPath: path.join(dir, '私有.' + ext), targetPath: target, sha256: digest(bytes) };
+    fs.writeFileSync(args.localPath, bytes);
+    c.send(call('upload', 'import_asset', args, metadata));
+    assert.deepEqual(await p.read(), { id, tool: 'import_asset', args: { targetPath: target, sha256: args.sha256 } });
+    p.send({ id: id++, result: { uploadId } });
+    const receipt = { path: target, bytes: bytes.length, sha256: args.sha256, staged: false, changed: false };
+    for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+      const frame = await p.read();
+      const chunk = bytes.subarray(offset, offset + chunkSize);
+      assert.equal(frame.id, id);
+      assert.ok(frame.args.dataBase64 === chunk.toString('base64'));
+      assert.equal(frame.args.offset, offset);
+      const received = offset + chunk.length;
+      p.send({ id: id++, result: received === bytes.length ? receipt : { received } });
+    }
+    const reply = await c.next();
+    assert.equal(reply.result.resultType, 'complete');
+    assert.deepEqual(reply.result.structuredContent, receipt);
+  }
+});
+
+test('local failures are indistinguishable and send zero chunks', async t => {
+  const c = client(t);
+  await c.init();
+  const p = await handshake(c, 1, undefined, goal, importContext);
+  const dir = assetFolder(t);
+  const local = name => path.join(dir, name + '.pdf');
+  fs.writeFileSync(local('source'), pdf);
+  fs.writeFileSync(local('empty'), '');
+  fs.writeFileSync(local('wrong-type'), 'private-content');
+  fs.mkdirSync(local('folder'));
+  fs.writeFileSync(local('large'), pdf);
+  fs.truncateSync(local('large'), 20 * 1024 * 1024 + 1);
+  let id = 2, expected;
+  async function unavailable(name, sha256 = digest(pdf)) {
+    await beginImport(c, p, { ...asset, localPath: local(name), sha256 }, id++);
+    const reply = await c.next();
+    assert.equal(failure(reply), 'ASSET_UNAVAILABLE', name);
+    expected ??= reply;
+    assert.deepEqual(reply, expected);
+    for (const secret of [path.basename(dir), digest(pdf), uploadId, hash, pdf.toString('base64'), 'private-content']) {
+      assert.ok(!encode(reply).includes(secret));
+    }
+  }
+  for (const name of ['missing', 'folder', 'large', 'empty']) await unavailable(name);
+  await unavailable('source', hash);
+  await unavailable('wrong-type', digest('private-content'));
+  fs.mkdirSync(path.join(dir, 'real'));
+  fs.writeFileSync(local('real/item'), pdf);
+  for (const [name, makeLink] of [
+    ['hard-link', () => fs.linkSync(local('source'), local('hard-link'))],
+    ['file-link', () => fs.symlinkSync(local('source'), local('file-link'), 'file')],
+    ['linked/item', () => fs.symlinkSync(path.join(dir, 'real'), path.join(dir, 'linked'), process.platform === 'win32' ? 'junction' : 'dir')],
+  ]) {
+    await t.test(name, async t => {
+      try { makeLink(); }
+      catch (error) {
+        if (error.code === 'EPERM') return t.skip('This environment does not allow creating this link');
+        throw error;
+      }
+      await unavailable(name);
+    });
+  }
+  c.send(call('done', 'list_files'));
+  assert.deepEqual(await p.read(), { id, tool: 'list_files', args: {} });
+  p.send({ id, result: { files: [] } });
+  assert.equal((await c.next()).id, 'done');
+});
+
+test('rejects a source changed during a bounded handle read, even if the snapshot has the requested hash', async t => {
+  const c = client(t);
+  await c.init();
+  const p = await handshake(c, 1, undefined, goal, importContext);
+  const localPath = path.join(assetFolder(t), 'changing.pdf');
+  fs.writeFileSync(localPath, pdf);
+  const handle = await fs.promises.open(localPath);
+  const prototype = Object.getPrototypeOf(handle);
+  await handle.close();
+  const read = prototype.read;
+  const hook = t.mock.method(prototype, 'read', async function (...args) {
+    const snapshot = await read.apply(this, args);
+    fs.appendFileSync(localPath, 'changed after snapshot');
+    return snapshot;
+  });
+  await beginImport(c, p, { ...asset, localPath, sha256: digest(pdf) });
+  assert.equal(failure(await c.next()), 'ASSET_UNAVAILABLE');
+  assert.equal(hook.mock.callCount(), 1);
+});
+
+test('stops at a desktop refusal before reading or after one chunk and sanitizes its error', async t => {
+  const c = client(t);
+  await c.init();
+  const p = await handshake(c, 1, undefined, goal, importContext);
+  const bytes = Buffer.concat([pdf, Buffer.alloc(chunkSize)]);
+  const args = { ...asset, localPath: path.join(assetFolder(t), 'private-name.pdf'), sha256: digest(bytes) };
+  const message = [args.localPath, pdf.toString('base64'), token, hash, uploadId].join(' ');
+  c.send(call('denied', 'import_asset', args));
+  assert.deepEqual(await p.read(), { id: 2, tool: 'import_asset', args: { sha256: args.sha256, targetPath: args.targetPath } });
+  p.send({ id: 2, error: { code: 'FILE_EXISTS', message } });
+  const denied = await c.next();
+  assert.equal(failure(denied), 'FILE_EXISTS');
+  assert.match(denied.result.content[0].text, /overwrite=true/);
+  fs.writeFileSync(args.localPath, bytes);
+  await beginImport(c, p, { ...args, overwrite: true }, 3);
+  const first = await p.read();
+  assert.equal(first.id, 4);
+  assert.equal(first.tool, 'import_asset_chunk');
+  p.send({ id: 4, error: { code: 'CONTEXT_REQUIRED', message } });
+  const failed = await c.next();
+  assert.equal(failure(failed), 'CONTEXT_REQUIRED');
+  assert.match(failed.result.content[0].text, /get_task_context/);
+  for (const secret of ['private-name', pdf.toString('base64'), hash, uploadId]) assert.ok(!encode([denied, failed]).includes(secret));
+  c.send(call(3, 'get_task_context'));
+  assert.deepEqual(await p.read(), { id: 5, tool: 'get_task_context', args: {} });
+  p.send({ id: 5, result: importContext });
+  await c.next();
+});
+
+test('rejects malformed import acknowledgements and never reports success or replays an uncertain upload', async t => {
+  const localPath = path.join(assetFolder(t), 'source.pdf');
+  for (const fault of ['uploadId', 'id', 'received', 'path', 'bytes', 'sha256', 'staged', 'applied', 'nextAction', 'pendingFiles', 'close']) {
+    const c = client(t);
+    await c.init();
+    const p = await handshake(c, 1, undefined, goal, importContext);
+    const bytes = fault === 'received' ? Buffer.concat([pdf, Buffer.alloc(chunkSize)]) : pdf;
+    const args = { ...asset, localPath, sha256: digest(bytes) };
+    fs.writeFileSync(localPath, bytes);
+    if (fault === 'uploadId') {
+      c.send(call('import', 'import_asset', args));
+      assert.equal((await p.read()).tool, 'import_asset');
+      p.send({ id: 2, result: { uploadId: uploadId.toUpperCase() } });
+    } else {
+      await beginImport(c, p, args);
+      assert.equal((await p.read()).tool, 'import_asset_chunk');
+      const receipt = { path: args.targetPath, bytes: bytes.length, sha256: args.sha256, staged: true };
+      if (fault === 'close') p.peer.end();
+      else if (fault === 'received') p.send({ id: 3, result: { received: 1 } });
+      else if (fault === 'id') p.send({ id: 2, result: receipt });
+      else p.send({ id: 3, result: { ...receipt, [fault]: fault === 'sha256' ? hash : null } });
+    }
+    const failed = await c.next();
+    assert.equal(failure(failed), 'CONNECTION_LOST', fault);
+    assert.ok(!encode(failed).includes(hash));
+    assert.ok(p.socket.destroyed);
+    c.send(call('later', 'import_asset', args));
+    assert.equal(failure(await c.next()), 'CONNECT_REQUIRED');
+    assert.equal(c.pipes.length, 1);
+  }
+});
+
+test('cancellation immediately after authorization or during transfer cannot leak into a later task', async t => {
+  const bytes = Buffer.concat([pdf, Buffer.alloc(chunkSize)]);
+  const args = { ...asset, localPath: path.join(assetFolder(t), 'cancel.pdf'), sha256: digest(bytes) };
+  fs.writeFileSync(args.localPath, bytes);
+  for (const duringChunk of [false, true]) {
+    const c = client(t);
+    await c.init();
+    const p = await handshake(c, 1, undefined, goal, importContext);
+    await beginImport(c, p, args);
+    if (duringChunk) assert.equal((await p.read()).tool, 'import_asset_chunk');
+    const frames = [];
+    p.peer.on('data', chunk => frames.push(chunk));
+    c.send(request(undefined, 'notifications/cancelled', { requestId: 'import' }), call(3, 'import_asset', args));
+    const reply = await c.next();
+    assert.equal(reply.id, 3);
+    assert.equal(failure(reply), 'CONNECT_REQUIRED');
+    assert.ok(p.socket.destroyed);
+    assert.equal(frames.length, 0);
+    await handshake(c, 4);
+    c.send(call(5, 'import_asset', args));
+    assert.equal(failure(await c.next()), 'DESKTOP_UPDATE_REQUIRED');
+  }
 });
 
 test('does not expose a client proof, goal or tool arguments to an unauthenticated peer', async t => {

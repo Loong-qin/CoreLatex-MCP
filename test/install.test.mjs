@@ -208,6 +208,6 @@ test('Windows CLI accepts one explicit client only and never prints malformed se
   const result = run('--client', 'cursor');
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /corelatex_active/);
-  assert.match(result.stdout, /CoreLatex MCP 0\.3\.0 verified, 33 tools \(cursor\)/);
+  assert.match(result.stdout, /CoreLatex MCP 0\.4\.0 verified, 34 tools \(cursor\)/);
   assert.ok(!(result.stdout + result.stderr + read(cursor)).includes(secret));
 });

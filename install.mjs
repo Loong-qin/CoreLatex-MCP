@@ -271,7 +271,7 @@ function verifyInstalled(env) {
   const list = replies[1]?.result?.tools;
   requireSafe(replies.length === 2 && replies[0]?.id === 1 && replies[1]?.id === 2 &&
     info?.name === 'corelatex-mcp' && /^\d+\.\d+\.\d+$/.test(info.version) && Array.isArray(list) &&
-    ['connect_task', 'compile_and_preview', 'run_parallel_edits', 'finish_task'].every(name => list.some(t => t?.name === name)), failure);
+    ['connect_task', 'import_asset', 'compile_and_preview', 'run_parallel_edits', 'finish_task'].every(name => list.some(t => t?.name === name)), failure);
   return { version: info.version, count: list.length };
 }
 
