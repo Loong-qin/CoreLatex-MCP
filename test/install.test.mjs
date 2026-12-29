@@ -6,7 +6,9 @@ import {
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { test } from 'node:test';
+import { tools } from '../corelatex-mcp.mjs';
 import { install } from '../install.mjs';
+import manifest from '../package.json' with { type: 'json' };
 
 const source = join(import.meta.dirname, '..', 'corelatex-mcp.mjs');
 const installer = join(import.meta.dirname, '..', 'install.mjs');
@@ -208,6 +210,6 @@ test('Windows CLI accepts one explicit client only and never prints malformed se
   const result = run('--client', 'cursor');
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /corelatex_active/);
-  assert.match(result.stdout, /CoreLatex MCP 0\.4\.0 verified, 34 tools \(cursor\)/);
+  assert.ok(result.stdout.includes('CoreLatex MCP ' + manifest.version + ' verified, ' + tools.length + ' tools (cursor)'));
   assert.ok(!(result.stdout + result.stderr + read(cursor)).includes(secret));
 });

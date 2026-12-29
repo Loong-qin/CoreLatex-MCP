@@ -1,6 +1,6 @@
 # CoreLatex MCP
 
-[CoreLatex Desktop](https://github.com/Loong-qin/CoreLatex-Desktop) 的本机 MCP 插件，供支持 stdio 的智能体在 Windows 10/11 x64 上使用。**只需安装 MCP，外部客户端无需安装 Skill。** 0.4.0 提供 34 个工具，支持把本机 PDF 和图片导入论文草稿、修改引用并试编译。每次连接后，智能体会收到该任务的实际权限、项目约定和工作流程。
+[CoreLatex Desktop](https://github.com/Loong-qin/CoreLatex-Desktop) 的本机 MCP 插件，供支持 stdio 的智能体在 Windows 10/11 x64 上使用。**只需安装 MCP，外部客户端无需安装 Skill。** 0.5.0 提供 37 个工具。你可以让智能体读取编辑器选区、仅修改选中的文字，或把本机插图导入草稿并试编译。每次连接后，智能体会收到该任务的实际权限、项目约定和工作流程。
 
 **项目修改由你逐条决定。** 智能体提交编译验证过的草稿后，你可以在原项目的「合并更改」中查看草稿 PDF，逐处编辑、保留或撤销文本修改。附件和删除按文件审核。
 
@@ -40,6 +40,17 @@
 
 逐条审查和完整工具需要 [CoreLatex 桌面版 1.5.0](https://github.com/Loong-qin/CoreLatex-Desktop/releases/tag/v1.5.0) 或更高版本。旧版桌面仍可使用原有授权和基础参数。没有「自动跟随」时可使用单项目配置。更新插件不会自动开启任何权限，重置已有授权前请先结束正在处理的任务。
 
+### 让智能体操作选中的文字
+
+使用桌面版 1.5.3 和插件 0.5.0，勾选「完整工具」。在源码编辑器选中一段并保持当前项目标签打开。切到外部智能体窗口不会改变项目。可以直接说：
+
+> 只润色我在 CoreLatex 里选中的这段，保留公式、引用和术语。即使别处有相同文字，也只改选中的这一处。试编译后交给我审核。
+
+- 「只读」和「修复」都可按需读取主选区、光标、可见行、未保存状态和 PDF 页码。PDF 预览不提供框选文字。未保存的选中文字和附近正文也可能发送给外部模型。没有请求时不发送编辑器正文。
+- `get_editor_context` 默认最多返回选中的 16,000 个 UTF-16 单位。`maxChars` 可调到 65,536，`contextLines` 可请求光标前后各 0–100 行。只需位置时用 `includeSelection=false` 并省略 `contextLines`。行列从 1 开始，`from`、`to` 从 0 开始，结束位置不包含在内。
+- 「修复」任务中，完整读取已保存的单个选区且文件版本一致、同文件没有其他暂存稿时，返回 `selectionId`。把它与新文字 `replace` 传给 `edit_selection`。桌面再次核对版本与选区，只暂存该处。随后试编译并提交审核。
+- 切换项目、选区移动或文件变化后，回到原项目重新获取并核对。若已有同文件草稿，用 `read_file` 对照正式稿和草稿，再用 `edit_file` 精确修改。连接另一个项目失败后，先用 `get_task_context` 确认当前任务。
+
 ### 让智能体替换论文插图
 
 使用桌面版 1.5.2 和插件 0.4.0 或更高版本。在「MCP 插件」选择「修复」并勾选「完整工具」。已经授权这个范围的用户只需更新软件和插件，重新加载客户端的 MCP 服务。下面的请求可以直接发给智能体。
@@ -53,7 +64,7 @@
 3. 调用 `import_asset`，传入本机绝对路径 `localPath`、上一步得到的 `sha256` 和项目相对路径 `targetPath`（例如 `figs/Figure6_Visual_Comparison.pdf`）。仅在确定要替换现有附件时传 `overwrite: true`。插件从本机读取并分段发送，桌面版不会收到源路径。无需把二进制内容粘贴到对话或写入工作区。
 4. 如有必要，用 `edit_file` 更新 `\includegraphics` 的项目路径。用 `compile_and_preview` 检查最新草稿与相关页面，再用 `finish_task` 提交。附件按文件审阅，正文可逐条审查。新目录会随附件获准后创建。
 
-支持 PDF、PNG、JPG 和 JPEG，单个文件最多 20 MiB。每份提案最多 20 个文件，附件及删除项的原件和新件各不超过 40 MiB。文件必须在运行插件的电脑上可读。远端沙箱内的路径、网址、网络共享路径、链接和目录不能直接导入。出现 `ASSET_UNAVAILABLE` 时先检查文件是否已生成在本机、格式与摘要是否一致。遇到名字冲突可改用新文件名并更新引用。
+支持 PDF、PNG、JPG 和 JPEG。桌面版 1.5.3 和插件 0.5.0 还支持 GIF、WebP。能预览的格式不一定能被当前 TeX 引擎直接引用。单个文件最多 20 MiB。每份提案最多 20 个文件，附件及删除项的原件和新件各不超过 40 MiB。文件必须在运行插件的电脑上可读。远端沙箱内的路径、网址、网络共享路径、链接和目录不能直接导入。出现 `ASSET_UNAVAILABLE` 时先检查文件是否已生成在本机、格式与摘要是否一致。遇到名字冲突可改用新文件名并更新引用。
 
 ### 如何确定项目
 
@@ -91,7 +102,9 @@
 | --- | --- |
 | 开始 | `connect_task` 传 `intent` 和 `goal`，用户点名时才填 `projectName`。每个连接一次处理一个任务。`get_task_context` 刷新同一任务的上下文。 |
 | 核对项目 | `get_document_context` 查看当前文档，`list_files` 列出草稿文件，`read_workspace` 查看工作区，`view_image` 预览 PNG、JPEG、WebP、GIF 或 PDF 图稿单页。 |
-| 导入插图 | 用 `import_asset` 将本机 PDF、PNG 或 JPEG 暂存到项目草稿。已有工作区文件继续使用 `copy_to_project`。 |
+| 获取选区 | `get_editor_context` 按需读取，`edit_selection` 用核验过的位置暂存修改。 |
+| 查看文件 | `list_files` 无参数时列项目文件。`permissions.filePaging` 为真时传 `directory`（根目录传空字符串或工作区传 `_workspace`）、`offset`（从 0 开始）、`limit`（默认 100，最多 500）列直属文件与子目录，按 `nextOffset` 续读，返回 `null` 表示已读完。`inspect_file` 按 `view` 查看类型、字节数、SHA-256 和暂存状态，不授予正文改写权限。 |
+| 导入插图 | 用 `import_asset` 将`permissions.assetFormats` 允许的本机图片或 PDF 暂存到项目草稿。已有工作区文件继续使用 `copy_to_project`。 |
 | 先读后改 | `read_file` 返回文本和 `version`。原有 `startLine`、`endLine` 含首尾行。完整工具还支持 `offset`、`limit` 分页和 `find` 搜索，两套行参数不能混用。默认 `view="effective"` 读草稿，`view="project"` 读正式文件。核对本地来源时传 `purpose="source"`。 |
 | 技能与资料 | `read_skill` 按需读取桌面端已启用的技能和附属文件。`web_search` 查线索，`web_fetch` 读原文核实。`read_project_memory` 核对项目记忆，`save_project_memory` 保存已确认的长期约定。 |
 | 沟通和协作 | `report_progress` 向作者显示进展。缺少必要事实时用 `ask_user` 在桌面提问并等待。`plan_task_graph` 安排角色或独立任务与依赖，`run_agent_graph` 执行所选的分析、查证、审阅或验证，需要开启协作并配置模型。 |

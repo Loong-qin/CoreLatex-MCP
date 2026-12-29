@@ -9,7 +9,7 @@ import { PassThrough, duplexPair } from 'node:stream';
 import { setImmediate } from 'node:timers/promises';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { serve, tools, validateToolArguments } from '../corelatex-mcp.mjs';
+import { assetFormats, matchesAssetFormat, serve, tools, usesExtendedArguments, validateToolArguments } from '../corelatex-mcp.mjs';
 import manifest from '../package.json' with { type: 'json' };
 
 const token = randomBytes(32).toString('hex');
@@ -30,6 +30,9 @@ const originalTools = [
 ];
 const hash = 'e'.repeat(64);
 const asset = { localPath: path.join(os.tmpdir(), 'private.pdf'), sha256: hash, targetPath: 'figures/chart.pdf' };
+const editorOptions = { includeSelection: true, contextLines: 3, maxChars: 2048 };
+const selectedEdit = { selectionId: 'current-selection', replace: '替换此处' };
+const directoryPage = { directory: '_workspace/uploads', offset: 0, limit: 100 };
 const section = (id, startLine) => ({
   id, label: '核对第 ' + startLine + ' 行', task: '核对术语', scope: [{ path: 'main.tex', startLine, endLine: startLine + 1 }],
 });
@@ -44,7 +47,9 @@ const graph = {
   ],
 };
 const extendedCalls = [
-  ['get_document_context', {}], ['read_workspace', {}],
+  ['get_document_context', {}], ['get_editor_context', editorOptions], ['edit_selection', selectedEdit],
+  ['inspect_file', { path: 'figures/chart.pdf', view: 'project' }], ['read_workspace', {}],
+  ['list_files', directoryPage],
   ['read_file', { path: 'main.tex', view: 'project', purpose: 'source', offset: 1, limit: 20, find: '术语' }],
   ['view_image', { path: 'figures/chart.pdf', page: 2 }], ['view_image', { path: '_workspace/img.webp' }],
   ['write_file', { path: '_workspace/plot.py', content: 'print("图")' }],
@@ -74,6 +79,9 @@ const extendedCalls = [
   ['compile_and_preview', { pages: 'overview' }], ['compile_and_preview', { overviewFrom: 13 }],
 ];
 const allNames = [...new Set([...originalTools, ...extendedCalls.map(([name]) => name)])];
+const fullContext = { taskId: 'task-1', permissions: {
+  mode: 'repair', extended: true, tools: allNames, assetFormats, filePaging: true,
+} };
 const encode = message => JSON.stringify(message) + '\n';
 const failure = reply => {
   assert.equal(reply.result.isError, true);
@@ -186,12 +194,13 @@ test('the standalone file negotiates legacy stdio and exits on EOF, with no non-
   assert.equal(init.result.serverInfo.version, manifest.version);
   assert.deepEqual(init.result.capabilities, { tools: {} });
   for (const marker of ['permissions', 'compile_and_preview', 'missingFiles', 'finish_task', 'review_ready', '逐条',
-    'run_agent_graph', 'ask_user', 'import_asset', 'Get-FileHash', 'ToLowerInvariant', 'Base64']) {
+    'run_agent_graph', 'ask_user', 'import_asset', 'Get-FileHash', 'ToLowerInvariant', 'Base64',
+    'get_editor_context', 'edit_selection', 'inspect_file', 'permissions.assetFormats']) {
     assert.ok(init.result.instructions.includes(marker), marker);
   }
   assert.deepEqual(ping.result, {});
   assert.equal(failure(error), 'INVALID_TOKEN');
-  assert.equal(allNames.length, 34);
+  assert.equal(allNames.length, 37);
   assert.deepEqual(list.result.tools.map(t => t.name), allNames);
   assert.ok(list.result.tools.every(t => t.inputSchema.type === 'object' && t.inputSchema.additionalProperties === false));
 });
@@ -280,6 +289,16 @@ test('tools/list declares closed input schemas, matching every tested argument a
   assert.deepEqual(upload.inputSchema.required, ['localPath', 'sha256', 'targetPath']);
   assert.equal(upload.annotations.readOnlyHint, false);
   assert.ok(!list.some(t => t.name === 'import_asset_chunk'));
+  for (const name of ['get_editor_context', 'inspect_file', 'list_files', 'edit_selection']) {
+    const { inputSchema, annotations } = list.find(tool => tool.name === name);
+    assert.equal(annotations.readOnlyHint, name !== 'edit_selection');
+    assert.equal(annotations.openWorldHint, false);
+    assert.deepEqual(inputSchema.required, name === 'edit_selection' ? ['selectionId', 'replace'] : name === 'inspect_file' ? ['path'] : []);
+  }
+  const context = fields('get_editor_context');
+  assert.equal(context.includeSelection.default, true);
+  assert.equal(context.contextLines.default, 0);
+  assert.equal(context.maxChars.default, 16000);
   assert.equal(c.pipes.length, 0);
 });
 
@@ -288,7 +307,7 @@ test('forwards extended desktop tools and preserves permissions, workflow and na
   await c.init();
   const p = await handshake(c, 1, undefined, goal, {
     taskId: 'task-1', workflow: ['先读后改', '编译验证', '逐条审核'],
-    permissions: { mode: 'repair', extended: true, tools: allNames, web: true, scripts: true },
+    permissions: { mode: 'repair', extended: true, tools: allNames, web: true, scripts: true, filePaging: true },
   });
   const images = [
     { mediaType: 'image/webp', imageBase64: 'UklGRg==' }, { mediaType: 'image/gif', imageBase64: 'R0lGODlh' },
@@ -333,11 +352,109 @@ test('prevents silent loss of expanded arguments on older desktops and refreshes
   }
 });
 
+test('returns editor positions, selected text, stale-selection failures and attachment metadata verbatim', async t => {
+  const c = client(t);
+  const p = await handshake(c, 1, metadata, goal, fullContext);
+  const selection = { from: 0, to: 4, start: { line: 1, column: 1 }, end: { line: 1, column: 5 },
+    text: '甲🧪乙', truncated: false };
+  const context = { activeFile: 'main.tex', selection, selectionId: selectedEdit.selectionId,
+    cursor: selection.end, visibleRange: { startLine: 1, endLine: 18 }, unsaved: false };
+  const file = { path: '_workspace/uploads/数据.bin', scope: 'workspace', view: 'effective',
+    exists: true, type: 'binary', size: 240, sha256: hash, staged: false, deletionPending: false };
+  const steps = [
+    ['get_editor_context', {}, { result: context }],
+    ['edit_selection', { ...selectedEdit, replace: '' }, { result: { path: context.activeFile, staged: true } }],
+    ['edit_selection', selectedEdit, { error: { code: 'SELECTION_STALE', message: '选区已过期。' } }],
+    ['get_editor_context', { includeSelection: false, contextLines: 0, maxChars: 1 },
+      { result: { activeFile: 'main.tex', selection: null, cursor: selection.start, unsaved: true } }],
+    ['get_editor_context', { contextLines: 100, maxChars: 65536 }, { result: { selection: null, pdfPage: 7 } }],
+    ['inspect_file', { path: file.path }, { result: file }],
+  ];
+  for (const [i, [tool, args, reply]] of steps.entries()) {
+    const id = i + 2;
+    c.send(call(id, tool, args, metadata));
+    assert.deepEqual(await p.read(), { id, tool, args });
+    p.send({ id, ...reply });
+    const response = await c.next();
+    if (reply.error) assert.equal(failure(response), reply.error.code);
+    else {
+      assert.deepEqual(response.result.structuredContent, reply.result);
+      assert.deepEqual(JSON.parse(response.result.content[0].text), reply.result);
+    }
+  }
+});
+
+test('only explicit directory options opt in to paging, including root and workspace pages', async t => {
+  const c = client(t);
+  await c.init();
+  const p = await handshake(c, 1, undefined, goal, fullContext);
+  assert.equal(usesExtendedArguments('list_files', {}), false);
+  let id = 2;
+  for (const args of [{ directory: '' }, { offset: 0 }, { limit: 500 }, { directory: '_workspace' }, directoryPage]) {
+    assert.equal(usesExtendedArguments('list_files', args), true);
+    c.send(call(id, 'list_files', args));
+    assert.deepEqual(await p.read(), { id, tool: 'list_files', args });
+    const result = { directory: args.directory ?? '', offset: 0, limit: args.limit ?? 100,
+      files: [{ path: 'figures', type: 'directory' }], total: 1, nextOffset: null };
+    p.send({ id: id++, result });
+    assert.deepEqual((await c.next()).result.structuredContent, result);
+  }
+});
+
+test('requires negotiated features before forwarding new requests and refreshes permissions per task', async t => {
+  const c = client(t);
+  await c.init();
+  const old = { ...fullContext, permissions: { extended: true, mode: 'repair',
+    tools: allNames.filter(name => !['get_editor_context', 'inspect_file', 'edit_selection'].includes(name)) } };
+  const p = await handshake(c, 1, undefined, goal, old);
+  const calls = [
+    ['get_editor_context', {}], ['edit_selection', selectedEdit], ['inspect_file', { path: 'file.pdf' }],
+    ['list_files', directoryPage], ...['gif', 'webp'].map(type => ['import_asset',
+      { ...asset, localPath: asset.localPath + '.' + type, targetPath: 'fig.' + type }]),
+  ];
+  c.send(...calls.map(([name, args], i) => call(i + 2, name, args)), call('files', 'list_files'));
+  assert.deepEqual(await p.read(), { id: 2, tool: 'list_files', args: {} });
+  p.send({ id: 2, result: { files: [] } });
+  for (const [name] of calls) {
+    const denial = await c.next();
+    assert.equal(failure(denial), 'DESKTOP_UPDATE_REQUIRED', name);
+    assert.match(denial.result.content[0].text, /1\.5\.3/);
+  }
+  assert.equal((await c.next()).id, 'files');
+  const refresh = async (id, permissions) => {
+    c.send(call(id, 'get_task_context'));
+    assert.deepEqual(await p.read(), { id, tool: 'get_task_context', args: {} });
+    p.send({ id, result: { taskId: old.taskId, permissions } });
+    assert.equal((await c.next()).id, id);
+  };
+  await refresh(3, { ...fullContext.permissions, mode: 'read' });
+  c.send(call('denied', 'edit_selection', selectedEdit), call(4, 'get_editor_context'));
+  assert.deepEqual(await p.read(), { id: 4, tool: 'get_editor_context', args: {} });
+  p.send({ id: 4, result: { selection: null } });
+  assert.equal(failure(await c.next()), 'READ_ONLY');
+  assert.deepEqual((await c.next()).result.structuredContent, { selection: null });
+  await refresh(5, { ...fullContext.permissions, extended: false });
+  for (const [name, args] of calls) {
+    c.send(call(6, name, args));
+    assert.equal(failure(await c.next()), 'EXTENDED_REQUIRED', name);
+  }
+});
+
 test('rejects undeclared nested fields, unsafe paths and ambiguous requests before opening the desktop', async t => {
   const c = client(t);
   await c.init();
   const [a, b] = branches;
   const invalid = [
+    ['get_editor_context', { path: 'a.tex' }], ['get_editor_context', { includeSelection: 1 }],
+    ['get_editor_context', { contextLines: -1 }], ['get_editor_context', { contextLines: 101 }],
+    ['get_editor_context', { maxChars: 0 }], ['get_editor_context', { maxChars: 65537 }],
+    ['edit_selection', { ...selectedEdit, path: 'a.tex' }], ['edit_selection', { ...selectedEdit, selectionId: ' ' }],
+    ['edit_selection', { selectionId: 'old' }], ['edit_selection', { ...selectedEdit, replace: null }],
+    ['inspect_file', { path: '../outside' }], ['inspect_file', { path: 'D:/outside' }],
+    ['inspect_file', { path: 'image.jpg', view: 'disk' }], ['inspect_file', {}],
+    ['list_files', { directory: '../outside' }], ['list_files', { directory: 'D:/outside' }],
+    ['list_files', { directory: '.' }], ['list_files', { directory: '_workspace//uploads' }],
+    ['list_files', { offset: -1 }], ['list_files', { limit: 0 }], ['list_files', { limit: 501 }],
     ['read_file', { path: 'main.tex', find: 'a\nb' }], ['read_file', { path: 'main.tex', view: 'unchecked' }],
     ['read_file', { path: 'main.tex', offset: 3, endLine: 4 }], ['read_file', { path: 'main.tex', limit: 0 }],
     ['write_file', { path: 'a.tex', content: '', rebase: { draftHash: hash } }],
@@ -410,6 +527,10 @@ const chunkSize = 512 * 1024;
 const importContext = { taskId: 'task-1', permissions: { mode: 'repair', extended: true, tools: allNames } };
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 const pdf = Buffer.from('%PDF-1.4\nprivate-local-data\n%%EOF\n');
+const longPdf = Buffer.concat([Buffer.from('%PDF-1.4\n'), Buffer.alloc(chunkSize), Buffer.from('\n%%EOF\n')]);
+const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=', 'base64');
+const gif = Buffer.from('R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==', 'base64');
+const webp = Buffer.from('UklGRiIAAABXRUJQVlA4IBYAAAAwAQCdASoBAAEADsD+JaQAA3AAAAAA', 'base64');
 
 function assetFolder(t) {
   const dir = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), 'corelatex-import-'));
@@ -440,9 +561,38 @@ test('import_asset accepts only a local absolute source, matching project destin
     'AUX .pdf', 'Com².pdf', 'a.pdf:stream.pdf', '图'.repeat(85) + '.pdf']) assert.ok(issue({ targetPath }), targetPath);
   for (const change of [{ sha256: hash.toUpperCase() }, { sha256: 'f'.repeat(63) }, { sha256: '' }, { hash },
     { overwrite: 'true' }, { uploadId }, { dataBase64: 'AAAA' }, { offset: 0 }]) assert.ok(issue(change));
-  for (const ext of ['gif', 'webp', 'svg', 'tex', 'eps', 'zip']) {
+  for (const ext of ['svg', 'tex', 'eps', 'zip']) {
     assert.ok(issue({ localPath: asset.localPath + '.' + ext, targetPath: 'fig.' + ext }));
   }
+  for (const ext of assetFormats) {
+    assert.equal(issue({ localPath: asset.localPath + '.' + ext, targetPath: 'fig.' + ext.toUpperCase() }), undefined);
+  }
+});
+
+test('checks image and PDF container markers on both endpoints, including RIFF lengths and padding', () => {
+  assert.deepEqual(assetFormats, ['pdf', 'png', 'jpg', 'jpeg', 'gif', 'webp']);
+  const jpeg = Buffer.from('ffd8ff00ffd9', 'hex');
+  for (const [type, bytes] of Object.entries({ png, gif, webp, pdf, jpeg, jpg: jpeg })) {
+    assert.equal(matchesAssetFormat(type, bytes), true, type);
+    assert.equal(matchesAssetFormat(type, Buffer.alloc(0)), false);
+    assert.equal(matchesAssetFormat(type, bytes.subarray(0, -3)), false);
+    assert.equal(matchesAssetFormat(type, bytes.subarray(1)), false);
+    assert.equal(matchesAssetFormat('svg', bytes), false);
+  }
+  const changed = (source, offset, field) => {
+    const bytes = Buffer.from(source);
+    if (typeof field === 'number') bytes.writeUInt32LE(field, offset);
+    else bytes.write(field, offset);
+    return bytes;
+  };
+  assert.equal(matchesAssetFormat('gif', changed(gif, 0, 'GIF87a')), true);
+  for (const bytes of [changed(gif, 0, 'GIF90a'), changed(gif, 6, 0), changed(gif, 8, 0), gif.subarray(0, -1)])
+    assert.equal(matchesAssetFormat('gif', bytes), false);
+  for (const tag of ['VP8L', 'VP8X']) assert.equal(matchesAssetFormat('webp', changed(webp, 12, tag)), true);
+  for (const bytes of [changed(webp, 4, 0), changed(webp, 8, 'WAVE'), changed(webp, 12, 'junk'),
+    changed(webp, 16, 0), changed(webp, 16, 0xffffffff),
+    changed(changed(webp.subarray(0, -1), 4, webp.length - 9), 16, webp.length - 21)])
+    assert.equal(matchesAssetFormat('webp', bytes), false);
 });
 
 test('requires Desktop support and the current repair grant before starting an upload', async t => {
@@ -485,17 +635,81 @@ test('never uses stale import permission after refresh, task end or a failed pro
   }
 });
 
-test('cancelling a queued project switch cannot send an import to the old project', async t => {
+test('a failed or cancelled switch blocks all queued project actions until the prior task is verified', async t => {
+  const actions = [
+    ['read_file', { path: 'main.tex' }], ['edit_file', edit], ['edit_selection', selectedEdit],
+    ['get_editor_context', {}], ['inspect_file', { path: 'chart.pdf' }], ['import_asset', asset],
+    ['finish_task', { summary: '送审' }], ['discard_task', {}],
+  ];
+  for (const cause of ['rejected', 'cancelled', 'invalid']) {
+    const c = client(t);
+    await c.init();
+    const p = await handshake(c, 1, undefined, goal, fullContext);
+    const next = { ...goal, projectName: cause === 'invalid' ? ' ' : '下一篇论文' };
+    const blocked = actions.map(([name, args], i) => call(i + 4, name, args));
+    c.send(call(2, 'list_files'), call(3, 'connect_task', next), ...blocked);
+    if (cause === 'cancelled') c.send(request(undefined, 'notifications/cancelled', { requestId: 3 }));
+    if (cause === 'invalid') assert.equal(failure(await c.next()), 'INVALID_ARGUMENTS');
+    assert.deepEqual(await p.read(), { id: 2, tool: 'list_files', args: {} });
+    p.send({ id: 2, result: { files: [] } });
+    assert.equal((await c.next()).id, 2);
+    let id = 3;
+    if (cause === 'rejected') {
+      assert.deepEqual(await p.read(), { id, tool: 'connect_task', args: next });
+      p.send({ id: id++, error: { code: 'TASK_ACTIVE', message: '已有任务。' } });
+      assert.equal(failure(await c.next()), 'TASK_ACTIVE');
+    }
+    for (const expected of blocked) {
+      const response = await c.next();
+      assert.equal(response.id, expected.id);
+      assert.equal(failure(response), 'CONNECT_REQUIRED', cause + ' ' + expected.params.name);
+    }
+    // A refresh must not authorize follow-up operations already in the queue.
+    c.send(call('refresh', 'get_task_context'), call('queued', 'edit_selection', selectedEdit), call('discard', 'discard_task'));
+    assert.deepEqual(await p.read(), { id, tool: 'get_task_context', args: {} });
+    p.send({ id: id++, result: fullContext });
+    assert.deepEqual((await c.next()).result.structuredContent, fullContext);
+    assert.equal(failure(await c.next()), 'CONNECT_REQUIRED');
+    assert.equal(failure(await c.next()), 'CONNECT_REQUIRED');
+    c.send(call('confirmed', 'get_editor_context'));
+    assert.deepEqual(await p.read(), { id, tool: 'get_editor_context', args: {} });
+    p.send({ id, result: { selection: null } });
+    assert.equal((await c.next()).id, 'confirmed');
+    assert.equal(p.socket.destroyed, false);
+  }
+});
+
+test('an explicit discard can release an inaccessible old task after the switch refusal', async t => {
   const c = client(t);
   await c.init();
-  const p = await handshake(c, 1, undefined, goal, importContext);
-  c.send(call(2, 'list_files'), call(3, 'connect_task', { ...goal, projectName: '下一篇论文' }),
-    call(4, 'import_asset', asset), request(undefined, 'notifications/cancelled', { requestId: 3 }));
-  assert.deepEqual(await p.read(), { id: 2, tool: 'list_files', args: {} });
-  p.send({ id: 2, result: { files: [] } });
-  assert.equal((await c.next()).id, 2);
+  const p = await handshake(c, 1, undefined, goal, fullContext);
+  c.send(call(2, 'connect_task', goal), call(3, 'discard_task'));
+  assert.equal((await p.read()).tool, 'connect_task');
+  p.send({ id: 2, error: { code: 'TASK_ACTIVE', message: '已有任务。' } });
+  assert.equal(failure(await c.next()), 'TASK_ACTIVE');
   assert.equal(failure(await c.next()), 'CONNECT_REQUIRED');
-  assert.equal(p.socket.destroyed, false);
+  c.send(call(4, 'get_task_context'), call(5, 'discard_task'));
+  assert.equal((await p.read()).tool, 'get_task_context');
+  p.send({ id: 3, error: { code: 'DESKTOP_403', message: '项目不可用。' } });
+  assert.equal(failure(await c.next()), 'DESKTOP_403');
+  assert.equal(failure(await c.next()), 'CONNECT_REQUIRED');
+  c.send(call(6, 'finish_task', { summary: '送审' }), call(7, 'discard_task'));
+  assert.deepEqual(await p.read(), { id: 4, tool: 'discard_task', args: {} });
+  p.send({ id: 4, result: { state: 'discarded' } });
+  assert.equal(failure(await c.next()), 'CONNECT_REQUIRED');
+  assert.equal((await c.next()).result.structuredContent.state, 'discarded');
+});
+
+test('task refresh cannot silently bind the connection to a different project task', async t => {
+  const c = client(t);
+  await c.init();
+  const p = await handshake(c, 1, undefined, goal, fullContext);
+  c.send(call(2, 'get_task_context'), call(3, 'edit_selection', selectedEdit));
+  assert.deepEqual(await p.read(), { id: 2, tool: 'get_task_context', args: {} });
+  p.send({ id: 2, result: { ...fullContext, taskId: 'other' } });
+  assert.equal(failure(await c.next()), 'PROJECT_SCOPE');
+  assert.equal(failure(await c.next()), 'CONNECT_REQUIRED');
+  assert.equal(p.socket.destroyed, true);
 });
 
 test('transfers a verified 20 MiB snapshot in ordered private chunks only after authorization', async t => {
@@ -537,13 +751,13 @@ test('transfers a verified 20 MiB snapshot in ordered private chunks only after 
   assert.equal(c.pipes.length, 1);
 });
 
-test('supports PNG, JPEG aliases, a short tail and a truthful unchanged receipt on modern stdio', async t => {
+test('supports PNG, JPEG aliases, GIF, WebP, a short tail and an unchanged receipt on modern stdio', async t => {
   const c = client(t);
-  const p = await handshake(c, 1, metadata, goal, importContext);
+  const p = await handshake(c, 1, metadata, goal, fullContext);
   const dir = assetFolder(t);
   let id = 2;
   for (const [ext, target, bytes] of [
-    ['PNG', 'a.png', Buffer.from('89504e470d0a1a0a00000000', 'hex')],
+    ['PNG', 'a.png', png], ['GIF', 'c.gif', gif], ['webp', 'd.WebP', webp],
     ['jpg', 'b.JPEG', Buffer.concat([Buffer.from('ffd8ff', 'hex'), Buffer.alloc(chunkSize), Buffer.from('ffd9', 'hex')])],
   ]) {
     const args = { localPath: path.join(dir, '私有.' + ext), targetPath: target, sha256: digest(bytes) };
@@ -639,7 +853,7 @@ test('stops at a desktop refusal before reading or after one chunk and sanitizes
   const c = client(t);
   await c.init();
   const p = await handshake(c, 1, undefined, goal, importContext);
-  const bytes = Buffer.concat([pdf, Buffer.alloc(chunkSize)]);
+  const bytes = longPdf;
   const args = { ...asset, localPath: path.join(assetFolder(t), 'private-name.pdf'), sha256: digest(bytes) };
   const message = [args.localPath, pdf.toString('base64'), token, hash, uploadId].join(' ');
   c.send(call('denied', 'import_asset', args));
@@ -670,7 +884,7 @@ test('rejects malformed import acknowledgements and never reports success or rep
     const c = client(t);
     await c.init();
     const p = await handshake(c, 1, undefined, goal, importContext);
-    const bytes = fault === 'received' ? Buffer.concat([pdf, Buffer.alloc(chunkSize)]) : pdf;
+    const bytes = fault === 'received' ? longPdf : pdf;
     const args = { ...asset, localPath, sha256: digest(bytes) };
     fs.writeFileSync(localPath, bytes);
     if (fault === 'uploadId') {
@@ -697,7 +911,7 @@ test('rejects malformed import acknowledgements and never reports success or rep
 });
 
 test('cancellation immediately after authorization or during transfer cannot leak into a later task', async t => {
-  const bytes = Buffer.concat([pdf, Buffer.alloc(chunkSize)]);
+  const bytes = longPdf;
   const args = { ...asset, localPath: path.join(assetFolder(t), 'cancel.pdf'), sha256: digest(bytes) };
   fs.writeFileSync(args.localPath, bytes);
   for (const duringChunk of [false, true]) {
