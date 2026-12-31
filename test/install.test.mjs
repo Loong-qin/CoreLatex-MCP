@@ -6,7 +6,7 @@ import {
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { test } from 'node:test';
-import { tools } from '../corelatex-mcp.mjs';
+import { corelatexPromptText, tools } from '../corelatex-mcp.mjs';
 import { install } from '../install.mjs';
 import manifest from '../package.json' with { type: 'json' };
 
@@ -46,7 +46,7 @@ function fixture(t) {
 
 test('Codex registers only the active profile and updates only the installed file on upgrade', t => {
   const { env, plugin, profile, entry, codex, claude, cursor } = fixture(t);
-  assert.deepEqual(install('codex', env), { copied: true, registered: true, backup: false });
+  assert.deepEqual(install('codex', env), { copied: true, registered: true, backup: false, shortcut: 'installed' });
   const config = read(codex);
   assert.ok(config.includes('[mcp_servers.corelatex_active]'));
   assert.ok(config.includes('command = ' + JSON.stringify(entry.command)));
@@ -55,13 +55,65 @@ test('Codex registers only the active profile and updates only the installed fil
   assert.ok(config.includes('CORELATEX_MCP_PROFILE_DIR = ' + JSON.stringify(profile)));
   assert.ok(!config.includes(secret) && !config.includes('TOKEN'));
   assert.equal(read(plugin), read(source));
-  assert.deepEqual(install('codex', env), { copied: false, registered: false, backup: false });
+  assert.deepEqual(install('codex', env), { copied: false, registered: false, backup: false, shortcut: 'current' });
   write(plugin, read(source) + '\n// previous release');
-  assert.deepEqual(install('codex', env), { copied: true, registered: false, backup: false });
+  assert.deepEqual(install('codex', env), { copied: true, registered: false, backup: false, shortcut: 'current' });
   assert.equal(read(plugin), read(source));
   assert.equal(read(codex), config);
   assert.deepEqual(backups(codex), []);
   for (const path of [profile, cursor, claude]) assert.equal(existsSync(path), false);
+});
+
+const skillFile = home => join(home, 'skills', 'corelatex', 'SKILL.md');
+
+test('Codex, Cursor and Claude Code install a client shortcut using the public prompt without credentials', t => {
+  const { env, codex, cursor, entry, claude } = fixture(t);
+  for (const [client, home] of [['codex', dirname(codex)], ['cursor', dirname(cursor)], ['claude-code', join(env.USERPROFILE, '.claude')]]) {
+    const file = skillFile(home);
+    assert.ok(!existsSync(file));
+    assert.equal(install(client, env).shortcut, 'installed');
+    const content = read(file);
+    assert.match(content, /^---\nname: corelatex\ndescription: [^\n]+\n---\n/);
+    assert.ok(content.includes(corelatexPromptText()));
+    assert.ok(!content.includes(secret) && !content.includes(env.USERPROFILE));
+    assert.equal(install(client, env).shortcut, 'current');
+  }
+  assert.ok(!existsSync(claude));
+  assert.deepEqual(JSON.parse(read(join(env.USERPROFILE, '.claude.json'))).mcpServers.corelatex_active, { type: 'stdio', ...entry });
+});
+
+test('command-only installation leaves MCP, grants and unrelated files untouched and keeps local edits', t => {
+  const { root, env, plugin, profile, codex } = fixture(t);
+  const custom = join(root, 'custom');
+  const file = skillFile(custom);
+  const command = () => install('codex', { CODEX_HOME: custom }, { commandOnly: true });
+  assert.deepEqual(command(), { shortcut: 'installed' });
+  assert.deepEqual(command(), { shortcut: 'current' });
+  for (const text of [read(file).replace('connect_task', 'my custom instructions'), 'private existing skill']) {
+    write(file, text);
+    assert.equal(command().shortcut, 'preserved');
+    assert.equal(read(file), text);
+  }
+  for (const path of [codex, profile, plugin, join(custom, 'config.toml')]) assert.ok(!existsSync(path));
+  assert.throws(() => install('claude-desktop', env, { commandOnly: true }));
+});
+
+test('existing commands and user service settings survive normal installation', t => {
+  const { env, root, cursor, claude } = fixture(t);
+  const file = skillFile(dirname(cursor));
+  write(file, 'user skill');
+  assert.equal(install('cursor', env).shortcut, 'preserved');
+  assert.equal(read(file), 'user skill');
+  assert.ok(JSON.parse(read(cursor)).mcpServers.corelatex_active);
+  env.CLAUDE_CONFIG_DIR = join(root, 'Claude settings');
+  const config = join(env.CLAUDE_CONFIG_DIR, '.claude.json');
+  write(config, '{"projects":{"x":{}},"mcpServers":{"other":{"command":"custom"}}}');
+  assert.equal(install('claude-code', env).shortcut, 'installed');
+  assert.ok(existsSync(skillFile(env.CLAUDE_CONFIG_DIR)));
+  assert.equal(JSON.parse(read(config)).mcpServers.other.command, 'custom');
+  assert.equal(existsSync(claude), false);
+  assert.equal(install('claude-desktop', env).shortcut, 'prompt');
+  assert.equal(existsSync(join(env.USERPROFILE, '.claude')), false);
 });
 
 test('Codex respects CODEX_HOME and preserves BOM, CRLF, project credentials and settings', t => {
@@ -77,6 +129,8 @@ test('Codex respects CODEX_HOME and preserves BOM, CRLF, project credentials and
   assert.equal(install('codex', env).registered, false);
   assert.equal(backups(path).length, 1);
   assert.equal(existsSync(codex), false);
+  assert.ok(existsSync(skillFile(env.CODEX_HOME)));
+  assert.ok(!existsSync(skillFile(dirname(codex))));
 });
 
 test('Codex distinguishes declarations from comments, strings and project paths', t => {
@@ -210,6 +264,12 @@ test('Windows CLI accepts one explicit client only and never prints malformed se
   const result = run('--client', 'cursor');
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /corelatex_active/);
+  assert.match(result.stdout, /新旧 MCP 协议/);
   assert.ok(result.stdout.includes('CoreLatex MCP ' + manifest.version + ' verified, ' + tools.length + ' tools (cursor)'));
+  assert.match(result.stdout, /\/corelatex/);
+  const command = run('--client', 'codex', '--command-only');
+  assert.equal(command.status, 0, command.stderr);
+  assert.ok(existsSync(skillFile(dirname(codex))));
+  assert.ok(!existsSync(codex));
   assert.ok(!(result.stdout + result.stderr + read(cursor)).includes(secret));
 });

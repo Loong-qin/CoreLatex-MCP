@@ -1,6 +1,6 @@
 {
   "name": "corelatex-mcp",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "private": true,
   "description": "Local stdio MCP server for CoreLatex Desktop on Windows",
   "license": "MIT",

@@ -2,8 +2,9 @@
 [CmdletBinding()]
 param(
   [Parameter(Mandatory = $true)]
-  [ValidateSet('codex','claude-desktop','cursor')]
-  [string]$Client
+  [ValidateSet('codex','claude-desktop','claude-code','cursor')]
+  [string]$Client,
+  [switch]$CommandOnly
 )
 
 $ErrorActionPreference = 'Stop'
@@ -34,7 +35,10 @@ function Get-CoreLatexNodeCandidates {
 
 $node = $null
 foreach ($candidate in (Get-CoreLatexNodeCandidates | Select-Object -Unique)) {
-  if ($candidate -notmatch '^[a-z]:\\' -or $candidate -match '\\(WindowsApps|Temp)\\' -or
+  # App updates can change the path of a bundled runtime. A command-only
+  # install never stores the Node path in a client's MCP configuration.
+  if ($candidate -notmatch '^[a-z]:\\' -or $candidate -match '\\Temp\\' -or
+      (!$CommandOnly -and $candidate -match '\\WindowsApps\\') -or
       !(Test-Path -LiteralPath $candidate -PathType Leaf)) { continue }
   $version = & $candidate --version
   if ($LASTEXITCODE -eq 0 -and $version -match '^v(\d+)\.' -and [int]$Matches[1] -ge 24) {
@@ -42,8 +46,10 @@ foreach ($candidate in (Get-CoreLatexNodeCandidates | Select-Object -Unique)) {
     break
   }
 }
-if (!$node) { throw 'Install CoreLatex Desktop or a permanent Node.js 24+ runtime first.' }
+if (!$node) { throw 'Install CoreLatex Desktop or a Node.js 24+ runtime first.' }
 
-# The Node entry point also verifies the installed stdio server and tool count.
-& $node (Join-Path $PSScriptRoot 'install.mjs') --client $Client.ToLowerInvariant()
+# The Node entry point also verifies the installed tools and prompt.
+$options = @('--client', $Client.ToLowerInvariant())
+if ($CommandOnly) { $options += '--command-only' }
+& $node (Join-Path $PSScriptRoot 'install.mjs') @options
 if ($LASTEXITCODE -ne 0) { throw 'CoreLatex MCP installation failed.' }

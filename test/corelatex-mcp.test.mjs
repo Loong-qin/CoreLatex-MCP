@@ -9,13 +9,16 @@ import { PassThrough, duplexPair } from 'node:stream';
 import { setImmediate } from 'node:timers/promises';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { assetFormats, matchesAssetFormat, serve, tools, usesExtendedArguments, validateToolArguments } from '../corelatex-mcp.mjs';
+import {
+  assetFormats, corelatexPrompt, corelatexPromptText, matchesAssetFormat, serve, tools, usesExtendedArguments, validateToolArguments,
+} from '../corelatex-mcp.mjs';
 import manifest from '../package.json' with { type: 'json' };
 
 const token = randomBytes(32).toString('hex');
 const version = '2025-11-25';
 const metadata = {
   'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+  'io.modelcontextprotocol/clientInfo': { name: 'test', version: '1' },
   'io.modelcontextprotocol/clientCapabilities': {},
 };
 const request = (id, method, params) => ({ jsonrpc: '2.0', id, method, params });
@@ -23,6 +26,8 @@ const initialize = (protocolVersion = version) => request(0, 'initialize', {
   protocolVersion, capabilities: {}, clientInfo: { name: 'test', version: '1' },
 });
 const call = (id, name, args, _meta) => request(id, 'tools/call', { name, arguments: args, _meta });
+const wire = (id, tool, args) => ({ id, tool, args, ...(tool === 'connect_task' && { contextPaging: true }) });
+const getPrompt = (id, args, _meta) => request(id, 'prompts/get', { name: 'corelatex', arguments: args, _meta });
 const goal = { intent: 'repair', goal: '修复编译错误' };
 const originalTools = [
   'connect_task', 'get_task_context', 'list_files', 'read_file', 'edit_draft', 'inspect_runtime_resources',
@@ -97,6 +102,20 @@ function reader(stream) {
   };
 }
 
+function runStdio(frames, env = {}) {
+  const vars = { ...process.env };
+  delete vars.CORELATEX_MCP_TOKEN;
+  delete vars.CORELATEX_MCP_PROFILE;
+  delete vars.CORELATEX_MCP_PROFILE_DIR;
+  const child = spawnSync(process.execPath, [fileURLToPath(new URL('../corelatex-mcp.mjs', import.meta.url))], {
+    env: { ...vars, ...env }, input: frames.map(encode).join(''), encoding: 'utf8', timeout: 5000,
+  });
+  assert.ok(!(child.stdout + child.stderr).includes(token), 'credential leaked on stdio');
+  assert.equal(child.status, 0, child.stderr);
+  assert.equal(child.stderr, '');
+  return child.stdout.trimEnd().split('\n').map(line => JSON.parse(line));
+}
+
 // Both halves are streams. The mock has to prove possession of the actual
 // test token, exactly like Desktop, before it can read any tool requests.
 function client(t, credential = token) {
@@ -137,11 +156,12 @@ async function handshake(c, id = 1, meta, args = goal, result = { taskId: 'task-
   assert.deepEqual(await pipe.read(), { proof: mac('client') });
   pipe.send({ ready: true });
   const first = await pipe.read();
-  assert.deepEqual(first, { id: first.id, tool: 'connect_task', args });
+  assert.deepEqual(first, wire(first.id, 'connect_task', args));
   pipe.send({ id: first.id, result });
   const response = await c.next();
   assert.equal(response.id, id);
-  if (args.projectName && args.projectName !== result.project?.name) assert.equal(failure(response), 'PROJECT_SCOPE');
+  if ((args.projectName && args.projectName !== result.project?.name) ||
+      (result.intent !== undefined && result.intent !== args.intent)) assert.equal(failure(response), 'PROJECT_SCOPE');
   else assert.deepEqual(response.result.structuredContent, result);
   return pipe;
 }
@@ -158,17 +178,8 @@ test('an older desktop cannot silently use another project when the user explici
 test('profile discovery requires opt-in and never overrides an explicit credential', t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'corelatex-discovery-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const entry = fileURLToPath(new URL('../corelatex-mcp.mjs', import.meta.url));
-  const request = [initialize(), call(1, 'connect_task', goal)].map(encode).join('');
-  const error = env => {
-    const vars = { ...process.env, CORELATEX_MCP_PROFILE_DIR: dir };
-    delete vars.CORELATEX_MCP_TOKEN;
-    delete vars.CORELATEX_MCP_PROFILE;
-    const p = spawnSync(process.execPath, [entry], { encoding: 'utf8', env: { ...vars, ...env }, input: request, timeout: 5000 });
-    assert.equal(p.status, 0);
-    assert.ok(!(p.stdout + p.stderr).includes(token));
-    return failure(JSON.parse(p.stdout.trim().split('\n').at(-1)));
-  };
+  const frames = [initialize(), call(1, 'connect_task', goal)];
+  const error = env => failure(runStdio(frames, { CORELATEX_MCP_PROFILE_DIR: dir, ...env }).at(-1));
   const auto = { CORELATEX_MCP_PROFILE: 'active' };
   const file = path.join(dir, 'active.json');
   assert.equal(error(auto), 'PROFILE_UNAVAILABLE');
@@ -182,18 +193,13 @@ test('profile discovery requires opt-in and never overrides an explicit credenti
 test('the standalone file negotiates legacy stdio and exits on EOF, with no non-protocol output', () => {
   const frames = [initialize(), request(undefined, 'notifications/initialized'), request('tools', 'tools/list'),
     request(2, 'ping'), call(3, 'connect_task', goal)];
-  const child = spawnSync(process.execPath, [fileURLToPath(new URL('../corelatex-mcp.mjs', import.meta.url))], {
-    env: { ...process.env, CORELATEX_MCP_TOKEN: '' }, input: frames.map(encode).join(''), encoding: 'utf8', timeout: 5000,
-  });
-  assert.equal(child.status, 0, child.stderr);
-  assert.equal(child.stderr, '');
-  const responses = child.stdout.trimEnd().split('\n').map(line => JSON.parse(line));
+  const responses = runStdio(frames, { CORELATEX_MCP_TOKEN: '' });
   assert.deepEqual(responses.map(r => r.id), [0, 'tools', 2, 3]);
   const [init, list, ping, error] = responses;
   assert.equal(init.result.protocolVersion, version);
   assert.equal(init.result.serverInfo.version, manifest.version);
-  assert.deepEqual(init.result.capabilities, { tools: {} });
-  for (const marker of ['permissions', 'compile_and_preview', 'missingFiles', 'finish_task', 'review_ready', '逐条',
+  assert.deepEqual(init.result.capabilities, { tools: {}, prompts: {} });
+  for (const marker of ['/corelatex', '自然语言', 'permissions', 'get_task_context', 'contextPages', '压缩', 'compile_and_preview', 'missingFiles', 'finish_task', 'review_ready', '逐条',
     'run_agent_graph', 'ask_user', 'import_asset', 'Get-FileHash', 'ToLowerInvariant', 'Base64',
     'get_editor_context', 'edit_selection', 'inspect_file', 'permissions.assetFormats']) {
     assert.ok(init.result.instructions.includes(marker), marker);
@@ -205,6 +211,40 @@ test('the standalone file negotiates legacy stdio and exits on EOF, with no non-
   assert.ok(list.result.tools.every(t => t.inputSchema.type === 'object' && t.inputSchema.additionalProperties === false));
 });
 
+test('only modern discovery and list responses carry the required catalogue cache policy', () => {
+  for (const _meta of [undefined, metadata]) {
+    const replies = runStdio([
+      _meta ? request(1, 'server/discover', { _meta }) : initialize(),
+      request(2, 'tools/list', { _meta }), request(3, 'prompts/list', { _meta }),
+      getPrompt(4, { task: 'Private' }, _meta),
+    ]);
+    assert.equal(replies.length, 4);
+    for (const { id, result } of replies) {
+      const catalogue = !!_meta && id !== 4;
+      assert.equal(result.ttlMs, catalogue ? 0 : undefined);
+      assert.equal(result.cacheScope, catalogue ? 'private' : undefined);
+    }
+  }
+});
+
+test('modern stdio prompt discovery and rendering are independent of credentials and active projects', () => {
+  const args = { task: '只检查交叉引用', projectName: '指定稿件' };
+  const frames = [request(1, 'server/discover', { _meta: metadata }), request(2, 'prompts/list', { _meta: metadata }),
+    getPrompt(3, args, metadata), getPrompt(4, undefined, metadata)];
+  const replies = runStdio(frames);
+  assert.deepEqual(replies.map(r => r.id), [1, 2, 3, 4]);
+  const [discovery, list, named, empty] = replies.map(r => r.result);
+  assert.equal(discovery._meta['io.modelcontextprotocol/serverInfo'].version, manifest.version);
+  assert.deepEqual(discovery.capabilities.prompts, {});
+  assert.deepEqual(list.prompts, [corelatexPrompt]);
+  assert.equal(named.messages[0].content.text, corelatexPromptText(args));
+  assert.equal(empty.messages[0].content.text, corelatexPromptText());
+  assert.deepEqual(runStdio(frames, { CORELATEX_MCP_TOKEN: token }), replies);
+  const dir = path.join(os.tmpdir(), 'corelatex-absent-' + randomBytes(8).toString('hex'));
+  assert.deepEqual(runStdio(frames, { CORELATEX_MCP_PROFILE: 'active', CORELATEX_MCP_PROFILE_DIR: dir }), replies);
+  assert.ok(!fs.existsSync(dir));
+});
+
 test('modern metadata works without initialize and is checked on every request', async t => {
   const c = client(t);
   c.send(request(1, 'server/discover', { _meta: metadata }),
@@ -213,12 +253,88 @@ test('modern metadata works without initialize and is checked on every request',
   const result = (await c.next()).result;
   assert.equal(result.resultType, 'complete');
   assert.equal(result._meta['io.modelcontextprotocol/serverInfo'].name, manifest.name);
+  assert.deepEqual(result.capabilities, { tools: {}, prompts: {} });
   assert.ok(result.supportedVersions.includes(metadata['io.modelcontextprotocol/protocolVersion']));
   assert.equal((await c.next()).error.code, -32022);
   assert.equal((await c.next()).error.code, -32602);
   assert.deepEqual((await c.next()).result.tools.map(t => t.name), allNames);
   assert.equal(c.pipes.length, 0);
   await handshake(c, 5, metadata);
+});
+
+test('legacy and modern clients can use the same optional /corelatex prompt without a desktop connection', async t => {
+  const task = '  只检查表格里的 \\ref{tab:one}。\n  不要改稿。  ';
+  const projectName = '论文 "A"\n第二稿';
+  for (const _meta of [undefined, metadata]) {
+    const c = client(t);
+    if (!_meta) await c.init();
+    c.send(request(1, 'prompts/list', { _meta }), getPrompt(2, undefined, _meta),
+      getPrompt(3, { task: ' \n', projectName: '' }, _meta), getPrompt(4, { task, projectName }, _meta),
+      getPrompt(5, { projectName }, _meta));
+    const list = (await c.next()).result;
+    assert.deepEqual(list.prompts, [corelatexPrompt]);
+    assert.equal(list.nextCursor, undefined);
+    const [prompt] = list.prompts;
+    assert.equal(prompt.name, 'corelatex');
+    assert.deepEqual(prompt.arguments.map(a => [a.name, a.required]), [['task', false], ['projectName', false]]);
+    const empty = (await c.next()).result;
+    assert.equal(empty.description, prompt.description);
+    assert.deepEqual(empty.messages, [{ role: 'user', content: { type: 'text', text: corelatexPromptText() } }]);
+    for (const marker of ['/corelatex', '询问', '安装', 'connect_task', 'goal', 'read', 'repair', '省略 projectName',
+      'project.name', 'scope', 'taskId', 'permissions.tools', 'finish_task', 'review_ready']) {
+      assert.ok(empty.messages[0].content.text.includes(marker), marker);
+    }
+    assert.deepEqual((await c.next()).result, empty);
+    const filled = (await c.next()).result;
+    for (const result of [list, empty, filled]) {
+      assert.equal(result.resultType, _meta ? 'complete' : undefined);
+      assert.equal(result._meta?.['io.modelcontextprotocol/serverInfo'].name, _meta ? manifest.name : undefined);
+    }
+    const named = (await c.next()).result.messages[0].content.text;
+    assert.ok(named.startsWith(corelatexPromptText()));
+    assert.ok(named.includes(JSON.stringify(projectName)));
+    assert.ok(!named.includes(projectName));
+    assert.ok(filled.messages[0].content.text.startsWith(named));
+    assert.ok(filled.messages[0].content.text.endsWith('\n' + task));
+    assert.equal(c.pipes.length, 0);
+  }
+});
+
+test('prompt validation uses JSON-RPC errors without reflecting private values or accepting tool parameters', async t => {
+  const c = client(t);
+  c.send(getPrompt(1));
+  assert.equal((await c.next()).error.code, -32600);
+  await c.init();
+  const invalid = [null, [], { task: 1 }, { task: '\0' }, { task: '\ud800' }, { task: 'a'.repeat(8001) },
+    { projectName: [] }, { projectName: 'a'.repeat(121) }, { intent: 'repair' }, { [token]: 'private' }, { token }];
+  const requests = [request(2, 'prompts/get', { name: token }), request(3, 'prompts/list', { cursor: token }),
+    ...invalid.map((args, i) => getPrompt(i + 4, args))];
+  c.send(...requests);
+  for (const { id } of requests) {
+    const reply = await c.next();
+    assert.equal(reply.id, id);
+    assert.equal(reply.error.code, -32602);
+  }
+  c.send(getPrompt('valid', { task: 'a'.repeat(8000), projectName: 'b'.repeat(120) }));
+  assert.ok((await c.next()).result.messages[0].content.text.endsWith('a'.repeat(8000)));
+  assert.equal(c.pipes.length, 0);
+});
+
+test('getting a prompt for another project neither waits for a tool nor changes the current task', async t => {
+  const c = client(t);
+  await c.init();
+  const p = await handshake(c, 1, undefined, goal, fullContext);
+  c.send(call(2, 'list_files'), getPrompt(3, { task: '检查引用', projectName: '另一篇论文' }), call(4, 'get_document_context'));
+  assert.deepEqual(await p.read(), { id: 2, tool: 'list_files', args: {} });
+  const prompt = await c.next();
+  assert.equal(prompt.id, 3);
+  assert.ok(prompt.result.messages[0].content.text.endsWith('检查引用'));
+  p.send({ id: 2, result: { files: [] } });
+  assert.equal((await c.next()).id, 2);
+  assert.deepEqual(await p.read(), { id: 3, tool: 'get_document_context', args: {} });
+  p.send({ id: 3, result: { path: 'main.tex' } });
+  assert.equal((await c.next()).result.structuredContent.path, 'main.tex');
+  assert.equal(c.pipes.length, 1);
 });
 
 test('rejects malformed requests and unsupported actions without opening a pipe', async t => {
@@ -265,7 +381,7 @@ test('tools/list declares closed input schemas, matching every tested argument a
     Object.values(schema.properties).forEach(check);
   };
   const originals = {
-    connect_task: ['intent', 'goal', 'projectName'], read_file: ['path', 'startLine', 'endLine'],
+    connect_task: ['intent', 'goal', 'projectName'], get_task_context: ['cursor'], read_file: ['path', 'startLine', 'endLine'],
     edit_draft: ['path', 'search', 'replace', 'version'], compile_and_preview: ['pages', 'dpi'],
     search_tex_packages: ['query'], install_tex_packages: ['packages'], finish_task: ['summary'], task_status: ['taskId'],
   };
@@ -346,7 +462,7 @@ test('prevents silent loss of expanded arguments on older desktops and refreshes
     [5, 'read_file', { path: 'main.tex', view: 'project' }, { version: hash }],
   ]) {
     c.send(call(id, tool, args));
-    assert.deepEqual(await p.read(), { id, tool, args });
+    assert.deepEqual(await p.read(), wire(id, tool, args));
     p.send({ id, result });
     assert.deepEqual((await c.next()).result.structuredContent, result);
   }
@@ -628,7 +744,7 @@ test('never uses stale import permission after refresh, task end or a failed pro
   ]) {
     c.send(call(id, name, args));
     if (denial) c.send(call('import', 'import_asset', asset));
-    assert.deepEqual(await p.read(), { id, tool: name, args });
+    assert.deepEqual(await p.read(), wire(id, name, args));
     p.send({ id, ...response });
     assert.equal((await c.next()).id, id);
     if (denial) assert.equal(failure(await c.next()), denial);
@@ -655,7 +771,7 @@ test('a failed or cancelled switch blocks all queued project actions until the p
     assert.equal((await c.next()).id, 2);
     let id = 3;
     if (cause === 'rejected') {
-      assert.deepEqual(await p.read(), { id, tool: 'connect_task', args: next });
+      assert.deepEqual(await p.read(), wire(id, 'connect_task', next));
       p.send({ id: id++, error: { code: 'TASK_ACTIVE', message: '已有任务。' } });
       assert.equal(failure(await c.next()), 'TASK_ACTIVE');
     }
@@ -700,16 +816,77 @@ test('an explicit discard can release an inaccessible old task after the switch 
   assert.equal((await c.next()).result.structuredContent.state, 'discarded');
 });
 
-test('task refresh cannot silently bind the connection to a different project task', async t => {
+test('refresh pins the original task, project identity, grant scope and declared intent', async t => {
+  const initial = { ...fullContext, project: { name: 'Paper', publicId: 'a' }, scope: 'project', intent: 'repair' };
+  const mismatch = client(t);
+  const refused = await handshake(mismatch, 1, metadata, { ...goal, intent: 'read' }, initial);
+  assert.equal(refused.socket.destroyed, true);
+  for (const change of [{ taskId: 'other' }, { project: { ...initial.project, publicId: 'b' } }, { scope: 'follow' }, { intent: 'read' }]) {
+    const c = client(t);
+    await c.init();
+    const p = await handshake(c, 1, undefined, goal, initial);
+    c.send(call(2, 'get_task_context'), call(3, 'edit_selection', selectedEdit));
+    assert.deepEqual(await p.read(), { id: 2, tool: 'get_task_context', args: {} });
+    p.send({ id: 2, result: { ...initial, ...change } });
+    assert.equal(failure(await c.next()), 'PROJECT_SCOPE');
+    assert.equal(failure(await c.next()), 'CONNECT_REQUIRED');
+    assert.equal(p.socket.destroyed, true);
+  }
+});
+
+test('context pages never replace task permissions or silently fall back to a full refresh', async t => {
+  const cursor = 'memories:5:' + hash;
+  const initial = { ...fullContext, project: { publicId: 'a' }, contextVersion: hash,
+    permissions: { ...fullContext.permissions, contextPaging: true } };
+  const c = client(t);
+  const p = await handshake(c, 1, metadata, goal, initial);
+  c.send(call('page', 'get_task_context', { cursor }, metadata), call('edit', 'edit_selection', selectedEdit, metadata));
+  assert.deepEqual(await p.read(), wire(2, 'get_task_context', { cursor }));
+  const page = { taskId: initial.taskId, contextVersion: hash, section: 'memories', memories: [{ id: 7 }], nextCursor: null };
+  p.send({ id: 2, result: page });
+  assert.deepEqual((await c.next()).result.structuredContent, page);
+  assert.deepEqual(await p.read(), wire(3, 'edit_selection', selectedEdit));
+  p.send({ id: 3, result: { staged: true } });
+  assert.equal((await c.next()).result.isError, false);
+  c.send(call(4, 'get_task_context', { cursor }, metadata));
+  assert.equal((await p.read()).id, 4);
+  p.send({ id: 4, result: { ...page, contextVersion: 'f'.repeat(64) } });
+  assert.equal(failure(await c.next()), 'CONTEXT_REQUIRED');
+  for (const value of ['invalid', 'config:0:' + hash, 'answers:-1:' + hash, cursor + 'x']) {
+    assert.ok(validateToolArguments('get_task_context', { cursor: value }));
+  }
+  const old = client(t);
+  await handshake(old, 1, metadata, goal, fullContext);
+  old.send(call('old', 'get_task_context', { cursor }, metadata));
+  assert.equal(failure(await old.next()), 'DESKTOP_UPDATE_REQUIRED');
+});
+
+test('changes queued before a new constraint or author answer are not applied, while reads and stable refreshes proceed', async t => {
   const c = client(t);
   await c.init();
-  const p = await handshake(c, 1, undefined, goal, fullContext);
-  c.send(call(2, 'get_task_context'), call(3, 'edit_selection', selectedEdit));
-  assert.deepEqual(await p.read(), { id: 2, tool: 'get_task_context', args: {} });
-  p.send({ id: 2, result: { ...fullContext, taskId: 'other' } });
-  assert.equal(failure(await c.next()), 'PROJECT_SCOPE');
-  assert.equal(failure(await c.next()), 'CONNECT_REQUIRED');
-  assert.equal(p.socket.destroyed, true);
+  const initial = { ...fullContext, project: { name: 'Paper', publicId: 'a' }, contextVersion: hash };
+  const p = await handshake(c, 1, undefined, goal, initial);
+  const refreshed = { ...initial, project: { ...initial.project, name: 'Renamed' }, contextVersion: 'b'.repeat(64) };
+  c.send(call(2, 'get_task_context'), call(3, 'edit_selection', selectedEdit), call(4, 'list_files'));
+  assert.deepEqual(await p.read(), wire(2, 'get_task_context', {}));
+  p.send({ id: 2, result: refreshed });
+  assert.deepEqual((await c.next()).result.structuredContent, refreshed);
+  assert.equal(failure(await c.next()), 'CONTEXT_REQUIRED');
+  assert.deepEqual(await p.read(), wire(3, 'list_files', {}));
+  p.send({ id: 3, result: { files: [] } });
+  assert.equal((await c.next()).id, 4);
+  c.send(call(5, 'get_task_context'), call(6, 'edit_selection', selectedEdit));
+  assert.deepEqual(await p.read(), wire(4, 'get_task_context', {}));
+  p.send({ id: 4, result: refreshed });
+  assert.equal((await c.next()).id, 5);
+  assert.deepEqual(await p.read(), wire(5, 'edit_selection', selectedEdit));
+  p.send({ id: 5, result: { staged: true } });
+  assert.equal((await c.next()).id, 6);
+  c.send(call(7, 'ask_user', { question: '是否继续？' }), call(8, 'finish_task', { summary: '送审' }));
+  assert.equal((await p.read()).tool, 'ask_user');
+  p.send({ id: 6, result: { answer: '先检查附录' } });
+  assert.equal((await c.next()).result.structuredContent.answer, '先检查附录');
+  assert.equal(failure(await c.next()), 'CONTEXT_REQUIRED');
 });
 
 test('transfers a verified 20 MiB snapshot in ordered private chunks only after authorization', async t => {
@@ -968,7 +1145,7 @@ test('serializes repair, verified package installation, recompile and review on 
   c.input.write(bytes.subarray(split));
   const images = [{ mediaType: 'image/jpeg', imageBase64: '/9j/2Q==' }, { mediaType: 'image/png', imageBase64: 'iVBORw0KGgo=' }];
   for (const [i, [tool, args]] of actions.entries()) {
-    assert.deepEqual(await p.read(), { id: i + 2, tool, args });
+    assert.deepEqual(await p.read(), wire(i + 2, tool, args));
     const result = { tool, text: '中文\n证据' };
     const response = Buffer.from(encode({ id: i + 2, result, images: args.pages ? images : undefined }));
     const end = response.indexOf('文') + 1;

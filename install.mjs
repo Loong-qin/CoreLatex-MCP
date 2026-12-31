@@ -1,15 +1,16 @@
 // MIT License, Copyright (c) 2026 the respective CoreLatex copyright holders
 import { spawnSync } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { hash, randomUUID } from 'node:crypto';
 import {
   closeSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
+import { corelatexPrompt, corelatexPromptText } from './corelatex-mcp.mjs';
 
-const clients = ['codex', 'claude-desktop', 'cursor'];
-const usage = '请运行 node install.mjs --client ' + clients.join('|');
+const clients = ['codex', 'claude-desktop', 'claude-code', 'cursor'];
+const usage = '请运行 node install.mjs --client ' + clients.join('|') + ' [--command-only]';
 const server = 'corelatex_active';
 const filename = 'corelatex-mcp.mjs';
 const marker = '# CoreLatex MCP (install.mjs)';
@@ -35,11 +36,26 @@ function directory(path) {
     '缺少当前用户的本地绝对路径，已停止安装。');
   return resolve(path);
 }
-function configPath(client, env) {
-  if (client === 'claude-desktop') return join(directory(env.APPDATA), 'Claude', 'claude_desktop_config.json');
-  if (client === 'cursor') return join(directory(env.USERPROFILE), '.cursor', 'mcp.json');
-  const home = env.CODEX_HOME ? directory(env.CODEX_HOME) : join(directory(env.USERPROFILE), '.codex');
-  return join(home, 'config.toml');
+function clientLayout(client, env) {
+  const userPath = name => join(directory(env.USERPROFILE), name);
+  switch (client) {
+    case 'codex': {
+      const home = env.CODEX_HOME ? directory(env.CODEX_HOME) : userPath('.codex');
+      return { home, config: join(home, 'config.toml'), format: codexConfig };
+    }
+    case 'cursor': {
+      const home = userPath('.cursor');
+      return { home, config: join(home, 'mcp.json'), format: jsonConfig, type: 'stdio' };
+    }
+    case 'claude-code': {
+      const home = env.CLAUDE_CONFIG_DIR ? directory(env.CLAUDE_CONFIG_DIR) : userPath('.claude');
+      const config = env.CLAUDE_CONFIG_DIR ? join(home, '.claude.json') : userPath('.claude.json');
+      return { home, config, format: jsonConfig, type: 'stdio' };
+    }
+    case 'claude-desktop':
+      return { config: join(directory(env.APPDATA), 'Claude', 'claude_desktop_config.json'), format: jsonConfig };
+    default: throw new InstallError(usage);
+  }
 }
 
 // Only operate on regular, unlinked files. Check directory components as
@@ -187,6 +203,7 @@ function members(text, start) {
 }
 
 function jsonConfig(text, entry) {
+  if (!text) text = '{}\n';
   const config = parse(text);
   requireSafe(isObject(config));
   const root = members(text, 0);
@@ -219,19 +236,43 @@ function isNode(path) {
   return typeof path === 'string' && isAbsolute(path) && /^node(?:\.exe)?$/i.test(basename(path));
 }
 
-// Run with the installed Node runtime. The only source is the sibling file
-// from the same checkout. No desktop credential is read or issued here.
-export function install(client, env) {
-  requireSafe(clients.includes(client), usage);
+// Use the same instructions for the client shortcut and MCP prompts/get.
+// A user may have their own skill, or have edited ours since installation.
+const skillMarker = '<!-- CoreLatex MCP (install.mjs) ';
+const managedSkill = body => body + skillMarker + hash('sha256', body) + ' -->\n';
+
+function prepareCommand(home) {
+  if (!home) return () => 'prompt';
+  const file = join(home, 'skills', corelatexPrompt.name, 'SKILL.md');
+  checkDirectory(dirname(file));
+  const previous = read(file);
+  if (previous !== undefined) {
+    const index = previous.lastIndexOf(skillMarker);
+    if (index < 0 || managedSkill(previous.slice(0, index)) !== previous) return () => 'preserved';
+  }
+  const next = managedSkill([
+    '---', 'name: ' + corelatexPrompt.name,
+    'description: ' + JSON.stringify(corelatexPrompt.description + ' 用于 /corelatex 或 $corelatex 指定的文稿任务。'),
+    '---', '', corelatexPromptText(), '',
+  ].join('\n'));
+  return () => replaceFile(file, previous, next) ? 'installed' : 'current';
+}
+
+export function install(client, env, { commandOnly = false } = {}) {
   requireSafe(Number(process.versions.node.split('.')[0]) >= 24 && isNode(process.execPath),
     '请使用已安装的 Node.js 24 或更高版本运行。');
+  const { home, config, format, type } = clientLayout(client, env);
+  const installCommand = prepareCommand(home);
+  if (commandOnly) {
+    requireSafe(home, '该客户端通过 MCP 提示使用 corelatex，不支持单独安装斜杠命令。');
+    return { shortcut: installCommand() };
+  }
   const local = directory(env.LOCALAPPDATA);
   const plugin = join(local, 'CoreLatex-MCP', filename);
-  const config = configPath(client, env);
   checkDirectory(dirname(plugin));
   checkDirectory(dirname(config));
   const entry = {
-    ...(client === 'cursor' && { type: 'stdio' }),
+    ...(type && { type }),
     command: process.execPath, args: [plugin],
     env: { CORELATEX_MCP_PROFILE: 'active', CORELATEX_MCP_PROFILE_DIR: join(local, 'CoreLatex', 'MCP') },
   };
@@ -243,37 +284,67 @@ export function install(client, env) {
   const original = read(config);
   const bom = original?.startsWith('\uFEFF') ? '\uFEFF' : '';
   const text = original?.slice(bom.length) ?? '';
-  const updated = client === 'codex' ? codexConfig(text, entry) : jsonConfig(text || '{}\n', entry);
+  const updated = format(text, entry);
   const copied = replaceFile(plugin, previous, source);
   const registered = replaceFile(config, original, bom + updated, true);
-  return { copied, registered, backup: registered && original !== undefined };
+  return { copied, registered, backup: registered && original !== undefined, shortcut: installCommand() };
 }
 
-// Both CLI entry points verify the installed executable. Never inherit a
-// project credential, follow profile or NODE_OPTIONS into the test process.
-function verifyInstalled(env) {
+// Probe each protocol with a fresh stdio connection. Neither process
+// inherits a project credential, follow profile or NODE_OPTIONS.
+function verifyProtocol(env, modern) {
   const plugin = join(directory(env.LOCALAPPDATA), 'CoreLatex-MCP', filename);
-  const requests = [
-    { id: 1, method: 'initialize', params: { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'installer', version: '1' } } },
+  const clientInfo = { name: 'installer', version: '1' };
+  const meta = 'io.modelcontextprotocol/';
+  const protocolVersion = modern ? '2026-07-28' : '2025-11-25';
+  const _meta = modern ? {
+    [meta + 'protocolVersion']: protocolVersion, [meta + 'clientInfo']: clientInfo, [meta + 'clientCapabilities']: {},
+  } : undefined;
+  const requests = modern ? [{ id: 1, method: 'server/discover', params: { _meta } }] : [
+    { id: 1, method: 'initialize', params: { protocolVersion, capabilities: {}, clientInfo } },
     { method: 'notifications/initialized' },
-    { id: 2, method: 'tools/list', params: {} },
   ];
+  requests.push(
+    { id: 2, method: 'tools/list', params: { _meta } },
+    { id: 3, method: 'prompts/list', params: { _meta } },
+    { id: 4, method: 'prompts/get', params: { _meta, name: corelatexPrompt.name } },
+  );
   const input = requests.map(req => JSON.stringify({ jsonrpc: '2.0', ...req }) + '\n').join('');
   const child = spawnSync(process.execPath, [plugin], {
     input, env: { SystemRoot: env.SystemRoot }, encoding: 'utf8', timeout: 10_000, windowsHide: true,
   });
-  const failure = 'MCP 已安装，但 stdio 自检失败。请检查 Node.js 版本和插件文件。';
+  const failure = 'MCP 已安装，但 ' + protocolVersion + ' stdio 自检失败。请检查 Node.js 版本和插件文件。';
   requireSafe(child.status === 0, failure);
   let replies;
   try { replies = child.stdout.trimEnd().split('\n').map(line => JSON.parse(line)); }
   catch { throw new InstallError(failure); }
-  const info = replies[0]?.result?.serverInfo;
-  const list = replies[1]?.result?.tools;
-  requireSafe(replies.length === 2 && replies[0]?.id === 1 && replies[1]?.id === 2 &&
+  const results = new Map(replies.map(({ id, result }) => [id, result]));
+  const handshake = results.get(1);
+  if (modern) {
+    requireSafe(handshake?.supportedVersions?.includes(protocolVersion) &&
+      replies.every(r => r.result?.resultType === 'complete') &&
+      [1, 2, 3].every(id => {
+        const entry = results.get(id);
+        return Number.isSafeInteger(entry?.ttlMs) && entry.ttlMs >= 0 && ['private', 'public'].includes(entry.cacheScope);
+      }), failure);
+  } else requireSafe(handshake?.protocolVersion === protocolVersion, failure);
+  const info = modern ? handshake._meta?.[meta + 'serverInfo'] : handshake.serverInfo;
+  const list = results.get(2)?.tools;
+  requireSafe(replies.length === 4 && handshake.capabilities?.tools && handshake.capabilities.prompts &&
+    handshake.instructions?.includes('get_task_context') &&
+    results.get(3)?.prompts?.some(p => p.name === corelatexPrompt.name) &&
+    results.get(4)?.messages?.[0]?.content?.text === corelatexPromptText() &&
     info?.name === 'corelatex-mcp' && /^\d+\.\d+\.\d+$/.test(info.version) && Array.isArray(list) &&
+    list.find(t => t?.name === 'get_task_context')?.inputSchema?.properties?.cursor?.type === 'string' &&
     ['connect_task', 'get_editor_context', 'edit_selection', 'inspect_file', 'import_asset', 'compile_and_preview',
       'run_parallel_edits', 'finish_task'].every(name => list.some(t => t?.name === name)), failure);
-  return { version: info.version, count: list.length };
+  return { version: info.version, tools: list };
+}
+
+function verifyInstalled(env) {
+  const result = verifyProtocol(env, true);
+  requireSafe(isDeepStrictEqual(result, verifyProtocol(env, false)), '新旧 MCP 协议返回的插件版本或工具清单不一致。');
+  return { version: result.version, count: result.tools.length };
 }
 
 if (import.meta.main ?? (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url)) {
@@ -282,13 +353,23 @@ if (import.meta.main ?? (process.argv[1] && pathToFileURL(process.argv[1]).href 
     if (args.length === 1 && args[0] === '--help') {
       console.log(usage);
     } else {
-      requireSafe(args.length === 2 && args[0] === '--client' && clients.includes(args[1]), usage);
+      const commandOnly = args.length === 3 && args[2] === '--command-only';
+      requireSafe((args.length === 2 || commandOnly) && args[0] === '--client' && clients.includes(args[1]), usage);
       requireSafe(process.platform === 'win32', '仅支持 Windows。');
-      const { copied, registered, backup } = install(args[1], process.env);
-      console.log(args[1] + ' 的 corelatex_active ' + (copied || registered ? '已安装或更新。' : '已是当前版本。'));
-      if (backup) console.log('原配置已在同目录备份为 *.corelatex-*.bak，请妥善保管。');
-      const { version, count } = verifyInstalled(process.env);
-      console.log('CoreLatex MCP ' + version + ' verified, ' + count + ' tools (' + args[1] + ').');
+      const { copied, registered, backup, shortcut } = install(args[1], process.env, { commandOnly });
+      if (!commandOnly) {
+        console.log(args[1] + ' 的 corelatex_active ' + (copied || registered ? '已安装或更新。' : '已是当前版本。'));
+        if (backup) console.log('原配置已在同目录备份为 *.corelatex-*.bak，请妥善保管。');
+        const { version, count } = verifyInstalled(process.env);
+        console.log('CoreLatex MCP ' + version + ' verified, ' + count + ' tools (' + args[1] + ').');
+        console.log('已验证新旧 MCP 协议、工具清单和提示 corelatex。');
+      }
+      if (shortcut === 'preserved') {
+        console.warn('已有同名技能或本地修改，已保留。未安装新的 /corelatex 指令。');
+        if (commandOnly) process.exitCode = 1;
+      } else if (shortcut !== 'prompt') {
+        console.log('已配置 /corelatex。重新加载客户端后，在斜杠菜单中选择 corelatex 并附上任务。');
+      }
     }
   } catch (error) {
     console.error(error instanceof InstallError ? error.message : '安装失败，请检查文件格式、访问权限和客户端配置后重试。');
