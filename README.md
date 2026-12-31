@@ -1,8 +1,28 @@
 # CoreLatex MCP
 
-[CoreLatex Desktop](https://github.com/Loong-qin/CoreLatex-Desktop) 的本机 MCP 插件，供支持 stdio 的智能体在 Windows 10/11 x64 上使用。0.6.0 提供 37 个工具和 `corelatex` 提示。安装器可同时添加 `/corelatex` 指令。只配置 MCP 也可以直接用自然语言调用。每次连接后，智能体会收到该任务的实际权限、项目约定和工作流程。
+[v0.6.0](https://github.com/Loong-qin/CoreLatex-MCP/releases/tag/v0.6.0) · [版本更新说明](./CHANGELOG.md) · [自动安装](#让智能体自动安装最新版) · [下载源码 ZIP](https://github.com/Loong-qin/CoreLatex-MCP/archive/refs/tags/v0.6.0.zip)
+
+CoreLatex MCP 让支持 stdio 的外部智能体在 Windows 10/11 x64 上检查、试编译和修改桌面版论文。安装后，用 `/corelatex` 或自然语言描述任务。插件提供 37 个工具和 `corelatex` 提示，实际可用的工具取决于桌面授权。
 
 **项目修改由你逐条决定。** 智能体提交编译验证过的草稿后，你可以在原项目的「合并更改」中查看草稿 PDF，逐处编辑、保留或撤销文本修改。附件和删除按文件审核。
+
+## 安装与升级
+
+推荐配合 [CoreLatex Desktop 1.6.0](https://github.com/Loong-qin/CoreLatex-Desktop/releases/tag/v1.6.0) 使用，可在桌面端[跟踪和停止任务](#跟踪和停止任务)，也可让智能体在长对话压缩后[恢复当前任务的上下文](#长对话后恢复上下文)。升级前请先结束进行中的任务，断开连接会丢失未提交的草稿。升级不会扩大已有授权。
+
+### 自动跟随当前项目
+
+首次安装和升级都可使用[自动安装提示词](#让智能体自动安装最新版)，它获取 `main` 分支的最新提交。要固定使用 0.6.0，请解压上方的源码 ZIP，在含有 `install.ps1` 的目录中运行以下命令。示例使用 Codex，其他客户端请按[安装位置](#安装位置)替换 `codex`。
+
+```powershell
+.\install.ps1 -Client codex
+```
+
+脚本会优先查找桌面版自带的 Node.js。如果无法运行 PowerShell 脚本，可用 Node.js 24 或更高版本执行 `node install.mjs --client codex`。看到 `CoreLatex MCP 0.6.0 verified, 37 tools (codex).` 后，重新加载客户端的 MCP 服务。首次使用还需在[桌面版授权](#第一次连接)。
+
+### 仅此项目
+
+首次使用时，请在桌面版选择「仅此项目」并[手动配置](#权限和手动配置)。桌面版生成的配置默认指向内置插件，升级桌面版后重新加载 MCP 服务即可。若手动指定了其他插件路径，请更新该路径下的 `corelatex-mcp.mjs`。需要快捷指令时可[只补装指令](#只补装指令)，保留原有连接。
 
 ## 用 /corelatex 发起任务
 
@@ -23,14 +43,17 @@
 | [Cursor](https://cursor.com/docs/context/skills)、[Claude Code](https://code.claude.com/docs/en/skills) | 输入 `/corelatex` 加任务。 |
 | Claude Desktop 和其他 MCP 客户端 | 客户端支持提示时从对应服务选择 `corelatex`，名称可能带服务前缀。也可直接说“用 CoreLatex 试编译当前论文”。 |
 
-**已有连接，只补装指令**。在本仓库根目录运行下面任一命令。其他支持技能的客户端把 `codex` 换成 `cursor` 或 `claude-code`。
+### 只补装指令
+
+已有 MCP 连接时，在解压后的源码目录运行以下命令。Cursor 和 Claude Code 用户把 `codex` 换成 `cursor` 或 `claude-code`。Claude Desktop 只配置 MCP，无需补装技能。
 
 ```powershell
 .\install.ps1 -Client codex -CommandOnly
-node install.mjs --client codex --command-only
 ```
 
-此模式只写入用户技能，适合已配置「仅此项目」的用户。它保留现有服务名、连接配置、插件版本及项目权限。要升级 MCP 服务本身，请按下节完整安装或更新手动配置指向的插件。若指令未出现，请确认客户端使用的用户目录、技能是否启用，重新加载客户端或新开会话。遇到同名自定义技能或手改文件时，安装器会提示并保留原文，文件路径见[安装位置](#安装位置)。
+使用 Node.js 时执行 `node install.mjs --client codex --command-only`。此模式只写入用户技能，保留现有服务名、连接配置、插件版本及项目权限。要更新服务本身，请按[安装与升级](#安装与升级)操作。
+
+若指令未出现，请确认客户端使用的用户目录、技能是否启用，重新加载客户端或新开会话。遇到同名自定义技能或手改文件时，安装器会提示并保留原文，文件路径见[安装位置](#安装位置)。
 
 ## 让智能体自动安装最新版
 
@@ -42,7 +65,7 @@ node install.mjs --client codex --command-only
 识别当前客户端并只安装到该客户端。Codex 用 codex，Cursor 用 cursor，Claude Code 用 claude-code，Claude Desktop 用 claude-desktop。在仓库根目录运行 .\install.ps1 -Client 对应名称。例如在 Codex 中执行 .\install.ps1 -Client codex。使用桌面版自带的 Node.js 或已安装的 Node.js 24+。
 如果本机执行策略禁止 PowerShell 脚本，直接使用同一 Node.js 运行 node install.mjs --client 对应名称，例如 node install.mjs --client codex。两个入口都会验证版本和工具数。
 请实际执行安装，保留现有 MCP、单项目连接和其他偏好，不要读取或输出项目令牌，不要代我开启项目权限。不要更改系统执行策略，也不要关闭正在使用的应用。
-确认安装器返回版本号及工具数，能热重载就重新加载 MCP。汇报版本、提交号、当前客户端的指令入口、安装器提示和是否需要重新启动客户端。若当前客户端不受支持或权限不足，准确报告阻碍，不要写入其他客户端。
+确认安装器返回版本号及工具数，确认没有进行中的 CoreLatex 任务且支持热重载时再重新加载 MCP。汇报版本、提交号、当前客户端的指令入口、安装器提示和是否需要重新启动客户端。若当前客户端不受支持或权限不足，准确报告阻碍，不要写入其他客户端。
 ```
 
 完整安装会注册 `corelatex_active`，启动已安装的插件，分别验证新版 `server/discover` 和旧版 `initialize`、工具列表和 `corelatex` 提示。验证不访问稿件。Codex、Cursor 和 Claude Code 同时安装用户技能。Claude Desktop 只配置 MCP。其他支持 stdio 的客户端可使用下面的手动配置方式。
@@ -52,12 +75,12 @@ node install.mjs --client codex --command-only
 ## 第一次连接
 
 1. 在桌面版打开论文，点击「MCP 插件」，首次打开直接显示授权设置，已有任务时切到「授权与接入」。选择「自动跟随」和「只读」或「修复」，按需开启「完整工具」，点击「开启自动跟随」。自动安装的客户端无需复制配置。授权在重启后保留。
-2. 保持桌面版运行，选中项目，对智能体说“用 CoreLatex 修复当前论文的编译错误，保留数据和排版风格，检查第一页并提交审核。”开启完整工具后，还可要求“核对图表引用，在最终稿上逐页检查版面，把改动交给我逐条审阅。”
+2. 保持桌面版运行，选中项目。只读时可说“用 CoreLatex 试编译当前论文，告诉我第一页有没有排版问题”。允许修复时可说“用 CoreLatex 修复当前论文的编译错误，保留数据和排版风格，检查第一页并提交审核”。
 3. 在原项目的「合并更改」中查看差异。进入「逐条审查」可手改绿色内容，再选「保留此修改」或「撤销此修改」。只有保留的修改才写入正文。「草稿 PDF」是提交时的快照。支持待审稿编译的桌面版还可直接点顶栏「编译」或按 Ctrl+S，预览最新待审修改、附件和手改内容。这个功能由桌面版提供，无需重新授权。
 
 ### 跟踪和停止任务
 
-在支持任务面板的桌面版中，点击项目顶栏的「MCP 插件 → 任务」查看目标、当前操作、进度和最近结果。外部智能体用 `ask_user` 提问时，在这里选择答案或填写回复，按 Enter 发送，Shift+Enter 换行。切换项目后，回到原项目处理问题或审阅已提交的修改。
+在桌面版 1.6.0 中，点击项目顶栏的「MCP 插件 → 任务」查看目标、当前操作、进度和暂存文件数。外部智能体用 `ask_user` 提问时，在这里选择答案或填写回复，按 Enter 发送，Shift+Enter 换行。切换项目后，回到原项目处理问题或从「最近任务」打开待审文件。
 
 「最近任务」在内存中保留每个项目最近 5 项结果，全局最多 100 项。重置或撤销授权会清除该授权的记录，退出桌面版后清空。已提交的提案仍可在原项目审阅。完整对话保留在外部客户端。
 
@@ -69,7 +92,7 @@ node install.mjs --client codex --command-only
 
 1. 对话被压缩、约束缺失或收到 `CONTEXT_REQUIRED` 时，先**不带参数**调用 `get_task_context`。确认 `taskId`、`project`、`scope`、`intent`、`goal`、`permissions` 和 `rules`。`pendingFiles` 是暂存文件数，核对当前原文仍要用 `read_file`。
 2. 桌面版和插件均支持分页时，首屏优先展示任务目标、规则、最新回答、置顶记忆和写作约束。若返回 `contextPages`，按需检查 `answers`、`styles`、`memories`、`skills` 中未读的部分。将对应的 `nextCursor` 原样作为 `get_task_context` 的 `cursor` 参数，沿返回的 `nextCursor` 续读至 `null`。回答从最新一组往前翻，每组内按时间排列。
-3. 设置、风格、项目记忆或回答更新后，旧游标可能失效。重新获取首屏并核对最新要求，对照已有草稿继续。不要重放可能已经生效的操作。旧版连接仍可使用无参数的上下文查询。
+3. 设置、风格、项目记忆或回答更新后，旧游标可能失效。刷新时发现约束变化，或收到作者对 `ask_user` 的答复时，插件会拦下按旧要求排队的修改并返回 `CONTEXT_REQUIRED`。重新获取首屏，用 `task_status` 核对暂存文件路径和已安装的包，再按新要求继续。不要重放可能已经生效的操作。旧版连接仍可使用无参数的上下文查询。
 
 ### 选择权限
 
@@ -84,11 +107,11 @@ node install.mjs --client codex --command-only
 
 **直接生效的操作**包括 `_workspace/` 的写入和删除、项目记忆变更，以及 TeX Live、宏包和 Python 依赖的安装。放弃草稿不会撤销这些操作。同一年份的 TeX Live 项目共享宏包，Python 依赖按项目安装。调用内置协作模型可能消耗你在桌面版配置的模型额度。
 
-逐条审查和完整工具需要 [CoreLatex 桌面版 1.5.0](https://github.com/Loong-qin/CoreLatex-Desktop/releases/tag/v1.5.0) 或更高版本。旧版桌面仍可使用原有授权和基础参数。没有「自动跟随」时可使用单项目配置。更新插件不会自动开启任何权限，重置已有授权前请先结束正在处理的任务。
+逐条审查和完整工具从桌面版 1.5.0 开始提供。旧版桌面仍可使用原有授权和基础参数。没有「自动跟随」时可使用单项目配置。重置已有授权前请先结束正在处理的任务。
 
 ### 让智能体操作选中的文字
 
-使用桌面版 1.5.3 和插件 0.5.0，勾选「完整工具」。在源码编辑器选中一段并保持当前项目标签打开。切到外部智能体窗口不会改变项目。可以直接说：
+从桌面版 1.5.3 和插件 0.5.0 起，勾选「完整工具」即可按需读取源码选区。要改稿还需选择「修复」。在源码编辑器选中一段并保持当前项目标签打开。切到外部智能体窗口不会改变项目。可以直接发送下面的请求。
 
 > 只润色我在 CoreLatex 里选中的这段，保留公式、引用和术语。即使别处有相同文字，也只改选中的这一处。试编译后交给我审核。
 
@@ -110,7 +133,7 @@ node install.mjs --client codex --command-only
 3. 调用 `import_asset`，传入本机绝对路径 `localPath`、上一步得到的 `sha256` 和项目相对路径 `targetPath`（例如 `figs/Figure6_Visual_Comparison.pdf`）。仅在确定要替换现有附件时传 `overwrite: true`。插件从本机读取并分段发送，桌面版不会收到源路径。无需把二进制内容粘贴到对话或写入工作区。
 4. 如有必要，用 `edit_file` 更新 `\includegraphics` 的项目路径。用 `compile_and_preview` 检查最新草稿与相关页面，再用 `finish_task` 提交。附件按文件审阅，正文可逐条审查。新目录会随附件获准后创建。
 
-支持 PDF、PNG、JPG 和 JPEG。桌面版 1.5.3 和插件 0.5.0 还支持 GIF、WebP。能预览的格式不一定能被当前 TeX 引擎直接引用。单个文件最多 20 MiB。每份提案最多 20 个文件，附件及删除项的原件和新件各不超过 40 MiB。文件必须在运行插件的电脑上可读。远端沙箱内的路径、网址、网络共享路径、链接和目录不能直接导入。出现 `ASSET_UNAVAILABLE` 时先检查文件是否已生成在本机、格式与摘要是否一致。遇到名字冲突可改用新文件名并更新引用。
+支持 PDF、PNG、JPG 和 JPEG。从桌面版 1.5.3 和插件 0.5.0 起还支持 GIF、WebP。能预览的格式不一定能被当前 TeX 引擎直接引用。单个文件最多 20 MiB。每份提案最多 20 个文件，附件及删除项的原件和新件各不超过 40 MiB。文件必须在运行插件的电脑上可读。远端沙箱内的路径、网址、网络共享路径、链接和目录不能直接导入。出现 `ASSET_UNAVAILABLE` 时先检查文件是否已生成在本机、格式与摘要是否一致。遇到名字冲突可改用新文件名并更新引用。
 
 ### 如何确定项目
 
