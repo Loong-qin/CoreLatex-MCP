@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { tools } from '../corelatex-mcp.mjs';
+import { projectTools, tools } from '../corelatex-mcp.mjs';
 
 // Standalone checkouts need no dependencies. With a Desktop checkout beside
 // this one, compare the public schemas against its actual desktop-mode tools.
@@ -55,7 +55,7 @@ test('desktop-mode getToolDefinitions has full MCP coverage down to nested optio
   const mcpTools = ['get_editor_context', 'edit_selection', 'inspect_file', 'import_asset'];
   // The stdio client alone resolves the local source. Desktop never gets its path.
   assert.ok(!desktop.some(d => d.name === 'import_asset'));
-  assert.deepEqual(new Set(schemas.keys()), new Set([...desktop.map(d => d.name), ...coordinator, ...lifecycle, ...mcpTools]));
+  assert.deepEqual(new Set(schemas.keys()), new Set([...desktop.map(d => d.name), ...coordinator, ...lifecycle, ...mcpTools, ...projectTools]));
   for (const { name, parameters } of desktop) compareSchema(name, schemas.get(name), parameters);
 });
 

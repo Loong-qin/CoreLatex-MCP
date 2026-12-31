@@ -75,6 +75,10 @@ test('Codex, Cursor and Claude Code install a client shortcut using the public p
     const content = read(file);
     assert.match(content, /^---\nname: corelatex\ndescription: [^\n]+\n---\n/);
     assert.ok(content.includes(corelatexPromptText()));
+    for (const marker of ['$corelatex', '自然语言', '支持时的 /corelatex', 'list_projects', 'download_pdf']) {
+      assert.ok(content.includes(marker), marker);
+    }
+    assert.ok(content.indexOf('list_projects') < content.indexOf('connect_task'));
     assert.ok(!content.includes(secret) && !content.includes(env.USERPROFILE));
     assert.equal(install(client, env).shortcut, 'current');
   }
@@ -269,6 +273,8 @@ test('Windows CLI accepts one explicit client only and never prints malformed se
   assert.match(result.stdout, /\/corelatex/);
   const command = run('--client', 'codex', '--command-only');
   assert.equal(command.status, 0, command.stderr);
+  for (const marker of ['$corelatex', '自然语言', '客户端支持时', '/corelatex']) assert.ok(command.stdout.includes(marker), marker);
+  assert.doesNotMatch(command.stdout, /斜杠菜单/);
   assert.ok(existsSync(skillFile(dirname(codex))));
   assert.ok(!existsSync(codex));
   assert.ok(!(result.stdout + result.stderr + read(cursor)).includes(secret));

@@ -10,7 +10,7 @@ import { setImmediate } from 'node:timers/promises';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
-  assetFormats, corelatexPrompt, corelatexPromptText, matchesAssetFormat, serve, tools, usesExtendedArguments, validateToolArguments,
+  assetFormats, corelatexPrompt, corelatexPromptText, desktopExecutable, matchesAssetFormat, projectTools, serve, tools, usesExtendedArguments, validateToolArguments,
 } from '../corelatex-mcp.mjs';
 import manifest from '../package.json' with { type: 'json' };
 
@@ -83,9 +83,10 @@ const extendedCalls = [
   ['compile_and_preview', { pages: 'all', pagesPerSheet: 6, overviewFrom: 7 }],
   ['compile_and_preview', { pages: 'overview' }], ['compile_and_preview', { overviewFrom: 13 }],
 ];
-const allNames = [...new Set([...originalTools, ...extendedCalls.map(([name]) => name)])];
+const taskNames = [...new Set([...originalTools, ...extendedCalls.map(([name]) => name)])];
+const allNames = [...projectTools, ...taskNames];
 const fullContext = { taskId: 'task-1', permissions: {
-  mode: 'repair', extended: true, tools: allNames, assetFormats, filePaging: true,
+  mode: 'repair', extended: true, tools: taskNames, assetFormats, filePaging: true,
 } };
 const encode = message => JSON.stringify(message) + '\n';
 const failure = reply => {
@@ -103,7 +104,7 @@ function reader(stream) {
 }
 
 function runStdio(frames, env = {}) {
-  const vars = { ...process.env };
+  const vars = { ...process.env, CORELATEX_MCP_AUTOSTART: '0' };
   delete vars.CORELATEX_MCP_TOKEN;
   delete vars.CORELATEX_MCP_PROFILE;
   delete vars.CORELATEX_MCP_PROFILE_DIR;
@@ -118,18 +119,20 @@ function runStdio(frames, env = {}) {
 
 // Both halves are streams. The mock has to prove possession of the actual
 // test token, exactly like Desktop, before it can read any tool requests.
-function client(t, credential = token) {
+function client(t, credential = token, options = {}) {
   const input = new PassThrough(), output = new PassThrough(), pipes = [];
   const next = reader(output);
   const stop = serve({
     input, output, token: credential,
     dial(path) {
+      options.beforeDial?.();
       const hash = createHash('sha256').update(token).digest('hex').slice(0, 32);
       assert.equal(path, '\\\\.\\pipe\\CoreLatex-MCP-' + hash);
       const [socket, peer] = duplexPair();
       pipes.push({ socket, peer, read: reader(peer), send: value => peer.write(encode(value)) });
       return socket;
     },
+    ...options,
   });
   t.after(() => {
     stop();
@@ -144,8 +147,7 @@ function client(t, credential = token) {
   return { input, output, next, send, init, pipes };
 }
 
-async function handshake(c, id = 1, meta, args = goal, result = { taskId: 'task-1' }) {
-  c.send(call(id, 'connect_task', args, meta));
+async function authenticate(c, capabilities) {
   const pipe = c.pipes.at(-1);
   const hello = await pipe.read();
   assert.deepEqual(hello, { hello: 1, nonce: hello.nonce });
@@ -154,13 +156,19 @@ async function handshake(c, id = 1, meta, args = goal, result = { taskId: 'task-
   const mac = role => createHmac('sha256', token).update([role, hello.nonce, nonce].join(':')).digest('hex');
   pipe.send({ nonce, proof: mac('server') });
   assert.deepEqual(await pipe.read(), { proof: mac('client') });
-  pipe.send({ ready: true });
+  pipe.send({ ready: true, ...capabilities });
+  return pipe;
+}
+
+async function handshake(c, id = 1, meta, args = goal, result = { taskId: 'task-1' }, capabilities) {
+  c.send(call(id, 'connect_task', args, meta));
+  const pipe = await authenticate(c, capabilities);
   const first = await pipe.read();
   assert.deepEqual(first, wire(first.id, 'connect_task', args));
   pipe.send({ id: first.id, result });
   const response = await c.next();
   assert.equal(response.id, id);
-  if ((args.projectName && args.projectName !== result.project?.name) ||
+  if ((args.projectName && args.projectName !== result.project?.name) || (args.projectId && args.projectId !== result.project?.publicId) ||
       (result.intent !== undefined && result.intent !== args.intent)) assert.equal(failure(response), 'PROJECT_SCOPE');
   else assert.deepEqual(response.result.structuredContent, result);
   return pipe;
@@ -173,6 +181,355 @@ test('an older desktop cannot silently use another project when the user explici
   const first = await handshake(c, 1, undefined, args, { project: { name: '另一篇' } });
   assert.ok(first.socket.destroyed);
   await handshake(c, 2, undefined, args, { project: { name: args.projectName } });
+});
+
+const projectsEnabled = { projectTools: true };
+const projectChanges = ['rename_project', 'archive_project', 'unarchive_project', 'delete_project', 'restore_project'];
+const paper = { projectId: 'paper-1', name: '论文' };
+const other = { projectId: 'paper-2', name: '论文' };
+const catalogue = {
+  scope: 'follow', workspaceReady: true, extended: false, manageProjects: true,
+  projects: [paper, other].map(p => ({ ...p, open: false, active: false })), total: 2, nextOffset: null,
+};
+const pinned = { ...fullContext, project: { publicId: paper.projectId, name: paper.name }, scope: 'follow', intent: 'repair',
+  permissions: { ...fullContext.permissions, tools: allNames, manageProjects: true } };
+const receipt = { ...paper, source: 'published', path: 'Downloads/论文.pdf', fileName: '论文.pdf', bytes: 40 };
+const zip = { ...receipt, fileName: '论文.zip', path: 'Downloads/论文.zip', source: 'project', includeWorkspace: false };
+const details = { ...paper, archived: false, deleted: false };
+
+test('project operations validate selectors, bounds and closed schemas before authenticating', async t => {
+  const c = client(t);
+  await c.init();
+  const invalid = [
+    ['list_projects', { query: 'x'.repeat(121) }], ['list_projects', { limit: 0 }], ['list_projects', { limit: 101 }],
+    ['list_projects', { view: 'deleted' }], ['create_project', { name: ' ' }], ['create_project', { name: 'x'.repeat(121) }],
+    ['create_project', { name: 'x', projectId: 'y' }], ['rename_project', { projectId: 'x' }], ['rename_project', { newName: 'x' }],
+    ['list_projects', { offset: -1 }], ['list_projects', { offset: 0.5 }], ['list_projects', { projectId: 'x' }],
+    ['export_project', { includeWorkspace: 1 }], ['export_project', { path: token }],
+    ['download_pdf', { source: 'draft' }], ['download_pdf', { includeWorkspace: true }],
+    ['open_project', { manageProjects: true }], ['close_project', { force: true }],
+  ];
+  for (const name of ['connect_task', ...projectTools.filter(n => !['list_projects', 'create_project'].includes(n))]) {
+    const required = name === 'connect_task' ? goal : name === 'rename_project' ? { newName: '改名' } : {};
+    for (const args of [{ projectId: 2 }, { projectId: ' ' }, { projectId: 'x'.repeat(129) },
+      { projectName: ' ' }, { projectName: 'x'.repeat(121) }, { projectId: 'x', projectName: token }])
+      invalid.push([name, { ...required, ...args }]);
+    if (projectChanges.includes(name)) invalid.push([name, required]);
+    else assert.equal(validateToolArguments(name, required), undefined);
+    for (const args of [{ projectId: 'x'.repeat(128) }, { projectName: 'x'.repeat(120) }])
+      assert.equal(validateToolArguments(name, { ...required, ...args }), undefined);
+  }
+  assert.equal(validateToolArguments('list_projects', { query: 'x'.repeat(120), limit: 100, offset: 0 }), undefined);
+  for (const [name, args] of invalid) {
+    c.send(call(1, name, args));
+    assert.equal(failure(await c.next()), 'INVALID_ARGUMENTS', name);
+  }
+  assert.equal(c.pipes.length, 0);
+});
+
+test('each project tool can authenticate first, without binding a task or replaying calls', async t => {
+  const steps = [
+    ['list_projects', { query: '论文', offset: 0, limit: 2, view: 'all' }, catalogue],
+    ['get_project', { projectId: paper.projectId }, details],
+    ['create_project', { name: paper.name }, details],
+    ['rename_project', { projectName: '旧标题', newName: ' 论文 ' }, details],
+    ['archive_project', { projectId: paper.projectId }, { ...details, archived: true }],
+    ['unarchive_project', { projectId: paper.projectId }, details],
+    ['delete_project', { projectId: paper.projectId }, { ...details, deleted: true, archived: true }],
+    ['restore_project', { projectId: paper.projectId }, { ...details, archived: true }],
+    ['open_project', { projectId: paper.projectId }, { ...paper, active: true, open: true, changed: true }],
+    ['close_project', { projectName: '唯一项目' }, { ...paper, name: '唯一项目', active: false, open: false, changed: true }],
+    ['export_project', { includeWorkspace: true }, { ...zip, includeWorkspace: true }],
+    ['download_pdf', {}, receipt],
+  ];
+  for (const _meta of [undefined, metadata]) for (const [name, args, result] of steps) {
+    const c = client(t);
+    if (!_meta) await c.init();
+    c.send(call('operation', name, args, _meta));
+    const p = await authenticate(c, projectsEnabled);
+    assert.deepEqual(await p.read(), wire(1, name, args));
+    p.send({ id: 1, result });
+    const response = await c.next();
+    assert.equal(response.id, 'operation');
+    assert.equal(response.result.resultType, _meta ? 'complete' : undefined);
+    assert.equal(response.result.isError, false);
+    assert.deepEqual(response.result.structuredContent, result);
+    assert.deepEqual(response.result.content, [{ type: 'text', text: JSON.stringify(result) }]);
+    for (const [tool, input] of [['get_task_context'], ['task_status'], ['list_files'], ['edit_selection', selectedEdit]]) {
+      c.send(call('unbound', tool, input, _meta));
+      assert.equal(failure(await c.next()), 'CONNECT_REQUIRED');
+    }
+    c.send(call('denied', 'export_project', {}, _meta));
+    assert.deepEqual(await p.read(), wire(2, 'export_project', {}));
+    p.send({ id: 2, error: { code: 'PROJECT_MANAGEMENT_REQUIRED', message: '无管理权限' } });
+    const denied = await c.next();
+    assert.equal(denied.result.resultType, _meta ? 'complete' : undefined);
+    assert.equal(failure(denied), 'PROJECT_MANAGEMENT_REQUIRED');
+    assert.equal(c.pipes.length, 1);
+  }
+});
+
+test('no active tab can be recovered by discovery and explicit ID on the same authenticated connection', async t => {
+  const c = client(t);
+  await c.init();
+  c.send(call(1, 'connect_task', goal), call(2, 'export_project'), call(3, 'list_projects'));
+  const p = await authenticate(c, projectsEnabled);
+  assert.deepEqual(await p.read(), wire(1, 'connect_task', goal));
+  p.send({ id: 1, error: { code: 'NO_ACTIVE_PROJECT', message: '未选中项目' } });
+  assert.equal(failure(await c.next()), 'NO_ACTIVE_PROJECT');
+  assert.equal(failure(await c.next()), 'CONNECT_REQUIRED');
+  assert.deepEqual(await p.read(), wire(2, 'list_projects', {}));
+  p.send({ id: 2, result: catalogue });
+  assert.deepEqual((await c.next()).result.structuredContent, catalogue);
+  const target = { projectId: paper.projectId };
+  for (const [id, name, args, result, sent = args] of [
+    [3, 'open_project', target, { ...paper, active: true, open: true, changed: true }],
+    [4, 'export_project', {}, zip],
+    [5, 'connect_task', { ...goal, ...target }, pinned],
+    [6, 'open_project', { projectId: other.projectId }, { ...other, open: true, active: true, changed: true }],
+    [7, 'list_projects', {}, { ...catalogue, permissions: { tools: [] } }],
+    [8, 'download_pdf', { source: 'preview' }, { ...receipt, source: 'preview' }, { ...target, source: 'preview' }],
+    [9, 'download_pdf', { source: 'published' }, receipt, { ...target, source: 'published' }],
+    [10, 'export_project', {}, zip, target],
+    [11, 'export_project', { projectId: other.projectId }, { ...zip, ...other }],
+    [12, 'edit_selection', selectedEdit, { staged: true }],
+    [13, 'get_task_context', {}, pinned],
+    [14, 'finish_task', { summary: '核对完成' }, { state: 'completed' }],
+    [15, 'download_pdf', {}, { ...receipt, ...other }],
+    [16, 'export_project', {}, { ...zip, ...other }],
+    [17, 'task_status', {}, { taskId: pinned.taskId, state: 'completed' }],
+  ]) {
+    c.send(call('request-' + id, name, args));
+    assert.deepEqual(await p.read(), wire(id, name, sent));
+    p.send({ id, result });
+    assert.deepEqual((await c.next()).result.structuredContent, result);
+  }
+  assert.equal(c.pipes.length, 1);
+});
+
+test('legacy acknowledgements never receive a new selector or project operation and still allow legacy calls', async t => {
+  const c = client(t);
+  await c.init();
+  c.send(call(1, 'list_projects'));
+  const p = await authenticate(c);
+  assert.equal(failure(await c.next()), 'DESKTOP_UPDATE_REQUIRED');
+  for (const name of projectTools.slice(1)) {
+    const args = name === 'create_project' ? { name: '项目' } : { projectId: paper.projectId, ...(name === 'rename_project' && { newName: '项目' }) };
+    c.send(call(2, name, args));
+    assert.equal(failure(await c.next()), 'DESKTOP_UPDATE_REQUIRED');
+  }
+  c.send(call(3, 'connect_task', { ...goal, projectId: paper.projectId }), call(4, 'list_files'), call(5, 'connect_task', goal));
+  assert.equal(failure(await c.next()), 'DESKTOP_UPDATE_REQUIRED');
+  assert.equal(failure(await c.next()), 'CONNECT_REQUIRED');
+  assert.deepEqual(await p.read(), wire(1, 'connect_task', goal));
+  p.send({ id: 1, result: fullContext });
+  assert.deepEqual((await c.next()).result.structuredContent, fullContext);
+  assert.equal(c.pipes.length, 1);
+});
+
+test('a read task retains its restrictions and project state receipts must match the requested transition', async t => {
+  const c = client(t);
+  await c.init();
+  const p = await handshake(c, 1, undefined, { ...goal, intent: 'read' }, {
+    ...pinned, intent: 'read', permissions: { ...pinned.permissions, mode: 'read' },
+  }, projectsEnabled);
+  const target = { projectId: paper.projectId };
+  c.send(call(2, 'delete_project', target), call(3, 'finish_task', { summary: '已核对' }));
+  assert.equal(failure(await c.next()), 'READ_ONLY');
+  assert.equal((await p.read()).tool, 'finish_task');
+  p.send({ id: 2, result: { state: 'completed' } });
+  assert.equal((await c.next()).result.isError, false);
+  for (const [id, name, args, code] of [
+    [3, 'rename_project', { ...target, newName: '新名' }, 'PROJECT_SCOPE'],
+    [4, 'archive_project', target, 'INVALID_RESPONSE'],
+    [5, 'delete_project', target, 'INVALID_RESPONSE'],
+  ]) {
+    c.send(call('change-' + id, name, args));
+    assert.deepEqual(await p.read(), wire(id, name, args));
+    p.send({ id, result: details });
+    assert.equal(failure(await c.next()), code);
+  }
+});
+
+test('wrong project identity, source or response ID cannot produce a successful receipt', async t => {
+  const c = client(t);
+  await c.init();
+  const wrong = await handshake(c, 1, undefined, { ...goal, projectId: other.projectId }, pinned, projectsEnabled);
+  assert.ok(wrong.socket.destroyed);
+  const p = await handshake(c, 2, undefined, goal, pinned, projectsEnabled);
+  for (const [id, name, args, result] of [
+    [3, 'download_pdf', { source: 'preview' }, receipt],
+    [4, 'download_pdf', {}, { ...receipt, ...other }],
+    [5, 'open_project', { projectId: other.projectId }, paper],
+    [6, 'list_projects', {}, { ...catalogue, scope: 'project' }],
+  ]) {
+    c.send(call(id, name, args));
+    assert.deepEqual(await p.read(), wire(id, name, name === 'download_pdf' ? { ...args, projectId: paper.projectId } : args));
+    p.send({ id, result });
+    assert.equal(failure(await c.next()), 'PROJECT_SCOPE');
+    assert.equal(p.socket.destroyed, false);
+  }
+  c.send(call(7, 'export_project'), call(8, 'edit_selection', selectedEdit));
+  assert.deepEqual(await p.read(), wire(7, 'export_project', { projectId: paper.projectId }));
+  p.send({ id: 8, result: receipt });
+  assert.equal(failure(await c.next()), 'CONNECTION_LOST');
+  assert.equal(failure(await c.next()), 'CONNECT_REQUIRED');
+  assert.equal(p.socket.destroyed, true);
+});
+
+test('cancelling a project operation drains its receipt without discarding a draft', async t => {
+  const c = client(t);
+  await c.init();
+  const p = await handshake(c, 1, undefined, goal, pinned, projectsEnabled);
+  c.send(call(2, 'open_project', { projectId: other.projectId }), call(3, 'get_task_context'));
+  assert.deepEqual(await p.read(), wire(2, 'open_project', { projectId: other.projectId }));
+  c.send(request(undefined, 'notifications/cancelled', { requestId: 2 }));
+  assert.equal(p.socket.destroyed, false);
+  p.send({ id: 2, result: { ...other, active: true, open: true, changed: true } });
+  assert.deepEqual(await p.read(), wire(3, 'get_task_context', {}));
+  p.send({ id: 3, result: pinned });
+  assert.deepEqual((await c.next()).result.structuredContent, pinned);
+  assert.equal(c.pipes.length, 1);
+});
+
+test('Windows discovery accepts only an installed layout or the host of the embedded runtime', () => {
+  const local = 'C:\\Users\\user\\AppData\\Local';
+  const bundled = 'D:\\便携版\\CoreLatex';
+  const installed = 'E:\\安装 目录\\CoreLatex';
+  const runtime = bundled + '\\runtime\\node\\node.exe';
+  const external = 'C:\\Program Files\\nodejs\\node.exe';
+  const regular = name => !name.endsWith('.corelatex-install') || !name.startsWith(bundled);
+  const find = (root, localAppData, node = external) => desktopExecutable(root, localAppData, node, regular);
+  assert.equal(find(installed, local, runtime), installed + '\\CoreLatex.exe');
+  assert.equal(find(undefined, local, runtime), bundled + '\\CoreLatex.exe');
+  assert.equal(find(undefined, local), local + '\\Programs\\CoreLatex\\CoreLatex.exe');
+  assert.equal(find(bundled), undefined); // No installation marker and not our runtime.
+  for (const root of ['relative', 'Z:', '\\\\server\\share', 'C:\\x\\..\\bad', 'C:\\root.\\bad', 'C:\\x:alternate', 'C:\\x\nbad']) {
+    assert.equal(find(root), undefined, root);
+  }
+  assert.equal(desktopExecutable(installed, undefined, external, file => !file.endsWith('desktop.mjs')), undefined);
+  assert.equal(desktopExecutable(installed, undefined, external, file => !file.endsWith('CoreLatex.exe')), undefined);
+});
+
+const follow = { token: undefined, env: { CORELATEX_MCP_PROFILE: 'active' } };
+const absent = () => { throw Object.assign(new Error('no such pipe'), { code: 'ENOENT' }); };
+
+test('a follow profile refuses a mismatched fixed grant before sending the first management request', async t => {
+  const c = client(t, token, { ...follow, readProfile: () => token });
+  await c.init();
+  c.send(call(1, 'delete_project', { projectId: paper.projectId }));
+  const p = await authenticate(c, { ...projectsEnabled, scope: 'project' });
+  assert.equal(failure(await c.next()), 'PROJECT_SCOPE');
+  assert.ok(p.socket.destroyed);
+});
+
+test('discovery, prompts, validation errors and unbound task calls cannot launch Desktop', async t => {
+  let probes = 0;
+  const c = client(t, token, { ...follow, readProfile: () => { probes++; }, startDesktop: () => { probes++; } });
+  await c.init();
+  c.send(request(1, 'tools/list'), request(2, 'prompts/list'), getPrompt(3),
+    request(4, 'server/discover', { _meta: metadata }), call(5, 'open_project', { exe: token }),
+    call(6, 'list_files'), call(7, 'connect_task', { ...goal, projectId: ' ' }));
+  for (let i = 1; i <= 4; i++) assert.equal((await c.next()).id, i);
+  const errors = [await c.next(), await c.next(), await c.next()];
+  assert.deepEqual(Object.fromEntries(errors.map(r => [r.id, failure(r)])),
+    { 5: 'INVALID_ARGUMENTS', 6: 'CONNECT_REQUIRED', 7: 'INVALID_ARGUMENTS' });
+  assert.equal(probes, 0);
+  assert.equal(c.pipes.length, 0);
+});
+
+test('cold startup re-reads the active profile and waits for the window before sending one operation', { timeout: 4000 }, async t => {
+  let starts = 0, reads = 0, dials = 0;
+  const ready = Promise.withResolvers();
+  const c = client(t, token, {
+    ...follow, readProfile() { if (++reads > 1) return token; },
+    startDesktop() { starts++; return 'started'; },
+    beforeDial() { if (++dials === 2) ready.resolve(); },
+  });
+  await c.init();
+  c.send(call(1, 'create_project', { name: paper.name }), call(2, 'list_projects'));
+  await setImmediate();
+  const waiting = await authenticate(c, { ...projectsEnabled, workspaceReady: false });
+  await ready.promise;
+  assert.ok(waiting.socket.destroyed);
+  const p = await authenticate(c, { ...projectsEnabled, workspaceReady: true });
+  assert.deepEqual(await p.read(), wire(1, 'create_project', { name: paper.name }));
+  p.send({ id: 1, result: details });
+  assert.deepEqual((await c.next()).result.structuredContent, details);
+  assert.deepEqual(await p.read(), wire(2, 'list_projects', {}));
+  p.send({ id: 2, result: catalogue });
+  assert.deepEqual((await c.next()).result.structuredContent, catalogue);
+  assert.equal(starts, 1);
+  assert.equal(reads, 3);
+});
+
+test('a fixed token waits for a missing pipe, never reads a follow credential and never replays a lost tool', async t => {
+  let starts = 0, dials = 0, reads = 0;
+  const c = client(t, token, {
+    env: follow.env, readProfile() { reads++; }, beforeDial() { if (++dials === 1) absent(); },
+    startDesktop() { starts++; return 'started'; },
+  });
+  await c.init();
+  c.send(call(1, 'connect_task', goal));
+  await setImmediate();
+  const p = await authenticate(c, projectsEnabled);
+  assert.deepEqual(await p.read(), wire(1, 'connect_task', goal));
+  p.send({ id: 1, result: { ...pinned, scope: 'project' } });
+  assert.equal((await c.next()).result.isError, false);
+  c.send(call(2, 'rename_project', { projectId: paper.projectId, newName: '新版' }));
+  assert.equal((await p.read()).tool, 'rename_project');
+  p.peer.end();
+  assert.equal(failure(await c.next()), 'CONNECTION_LOST');
+  assert.deepEqual({ starts, dials, reads }, { starts: 1, dials: 2, reads: 0 });
+});
+
+test('a running app without a grant, failed startup and revoked tokens never cause a launch loop', async t => {
+  for (const [state, code] of [['running', 'PROFILE_UNAVAILABLE'], ['missing', 'DESKTOP_NOT_FOUND'],
+    ['error', 'DESKTOP_START_FAILED'], ['started', 'DESKTOP_START_TIMEOUT']]) {
+    let probes = 0;
+    const c = client(t, token, {
+      ...follow, startupTimeout: 5, readProfile: () => state === 'started' ? token : undefined,
+      beforeDial: absent, startDesktop() { probes++; if (state === 'error') throw new Error(token); return state; },
+    });
+    await c.init();
+    c.send(call(1, 'list_projects'), call(2, 'list_projects'));
+    assert.equal(failure(await c.next()), code);
+    assert.equal(failure(await c.next()), state === 'started' ? 'CONNECTION_FAILED' : 'PROFILE_UNAVAILABLE');
+    assert.equal(probes, 1);
+    assert.equal(c.pipes.length, 0);
+  }
+});
+
+test('startup is skipped for an invalid credential, a failed proof and an explicit opt-out', async t => {
+  let starts = 0;
+  const startDesktop = () => { starts++; return 'missing'; };
+  const invalid = client(t, 'bad', { startDesktop, env: follow.env });
+  invalid.send(call(1, 'list_projects', {}, metadata));
+  assert.equal(failure(await invalid.next()), 'INVALID_TOKEN');
+  const disabled = client(t, token, { env: { CORELATEX_MCP_AUTOSTART: '0' }, beforeDial: absent, startDesktop });
+  disabled.send(call(2, 'list_projects', {}, metadata));
+  assert.equal(failure(await disabled.next()), 'CONNECTION_FAILED');
+  const bad = client(t, token, { env: {}, startDesktop });
+  bad.send(call(3, 'get_project', {}, metadata));
+  const p = bad.pipes[0];
+  assert.equal((await p.read()).hello, 1);
+  p.send({ nonce: hash, proof: hash });
+  assert.equal(failure(await bad.next()), 'CONNECTION_FAILED');
+  assert.ok(p.socket.destroyed);
+  assert.equal(starts, 0);
+});
+
+test('cancelling during startup prevents the queued tool from reaching any pipe', async t => {
+  let aborted = false;
+  const c = client(t, token, { ...follow, readProfile: () => undefined, startDesktop(signal) {
+    return new Promise(resolve => signal.addEventListener('abort', () => { aborted = true; resolve('started'); }));
+  } });
+  await c.init();
+  c.send(call(1, 'create_project', { name: paper.name }),
+    request(undefined, 'notifications/cancelled', { requestId: 1 }), call(2, 'task_status'));
+  assert.equal(failure(await c.next()), 'CONNECT_REQUIRED');
+  assert.ok(aborted);
+  assert.equal(c.pipes.length, 0);
 });
 
 test('profile discovery requires opt-in and never overrides an explicit credential', t => {
@@ -206,7 +563,9 @@ test('the standalone file negotiates legacy stdio and exits on EOF, with no non-
   }
   assert.deepEqual(ping.result, {});
   assert.equal(failure(error), 'INVALID_TOKEN');
-  assert.equal(allNames.length, 37);
+  assert.equal(manifest.version, '0.7.0');
+  assert.deepEqual(projectTools, ['list_projects', 'get_project', 'create_project', ...projectChanges, 'open_project', 'close_project', 'export_project', 'download_pdf']);
+  assert.equal(allNames.length, 49);
   assert.deepEqual(list.result.tools.map(t => t.name), allNames);
   assert.ok(list.result.tools.every(t => t.inputSchema.type === 'object' && t.inputSchema.additionalProperties === false));
 });
@@ -276,14 +635,17 @@ test('legacy and modern clients can use the same optional /corelatex prompt with
     assert.equal(list.nextCursor, undefined);
     const [prompt] = list.prompts;
     assert.equal(prompt.name, 'corelatex');
-    assert.deepEqual(prompt.arguments.map(a => [a.name, a.required]), [['task', false], ['projectName', false]]);
+    assert.deepEqual(prompt.arguments.map(a => [a.name, a.required]), [['task', false], ['projectName', false], ['projectId', false]]);
     const empty = (await c.next()).result;
     assert.equal(empty.description, prompt.description);
     assert.deepEqual(empty.messages, [{ role: 'user', content: { type: 'text', text: corelatexPromptText() } }]);
-    for (const marker of ['/corelatex', '询问', '安装', 'connect_task', 'goal', 'read', 'repair', '省略 projectName',
+    for (const marker of ['$corelatex', '/corelatex', '自然语言', '询问', '安装', 'connect_task', 'goal', 'read', 'repair', '省略 projectName',
+      ...projectTools, 'projectId', 'manageProjects', 'includeWorkspace', 'published', 'preview',
       'project.name', 'scope', 'taskId', 'permissions.tools', 'finish_task', 'review_ready']) {
       assert.ok(empty.messages[0].content.text.includes(marker), marker);
     }
+    const guide = empty.messages[0].content.text;
+    for (const name of projectTools) assert.ok(guide.indexOf(name) < guide.indexOf('connect_task'), name);
     assert.deepEqual((await c.next()).result, empty);
     const filled = (await c.next()).result;
     for (const result of [list, empty, filled]) {
@@ -306,7 +668,8 @@ test('prompt validation uses JSON-RPC errors without reflecting private values o
   assert.equal((await c.next()).error.code, -32600);
   await c.init();
   const invalid = [null, [], { task: 1 }, { task: '\0' }, { task: '\ud800' }, { task: 'a'.repeat(8001) },
-    { projectName: [] }, { projectName: 'a'.repeat(121) }, { intent: 'repair' }, { [token]: 'private' }, { token }];
+    { projectName: [] }, { projectName: 'a'.repeat(121) }, { projectId: 1 }, { projectId: 'a'.repeat(129) },
+    { projectName: token, projectId: 'x' }, { intent: 'repair' }, { [token]: 'private' }, { token }];
   const requests = [request(2, 'prompts/get', { name: token }), request(3, 'prompts/list', { cursor: token }),
     ...invalid.map((args, i) => getPrompt(i + 4, args))];
   c.send(...requests);
@@ -317,6 +680,8 @@ test('prompt validation uses JSON-RPC errors without reflecting private values o
   }
   c.send(getPrompt('valid', { task: 'a'.repeat(8000), projectName: 'b'.repeat(120) }));
   assert.ok((await c.next()).result.messages[0].content.text.endsWith('a'.repeat(8000)));
+  c.send(getPrompt('by-id', { projectName: ' ', projectId: 'c'.repeat(128) }));
+  assert.ok((await c.next()).result.messages[0].content.text.includes(JSON.stringify('c'.repeat(128))));
   assert.equal(c.pipes.length, 0);
 });
 
@@ -381,7 +746,11 @@ test('tools/list declares closed input schemas, matching every tested argument a
     Object.values(schema.properties).forEach(check);
   };
   const originals = {
-    connect_task: ['intent', 'goal', 'projectName'], get_task_context: ['cursor'], read_file: ['path', 'startLine', 'endLine'],
+    list_projects: ['query', 'offset', 'limit', 'view'], get_project: ['projectId', 'projectName'], create_project: ['name'],
+    ...Object.fromEntries(projectChanges.map(name => [name, ['projectId', 'projectName']])),
+    rename_project: ['projectId', 'projectName', 'newName'], open_project: ['projectId', 'projectName'], close_project: ['projectId', 'projectName'],
+    export_project: ['projectId', 'projectName', 'includeWorkspace'], download_pdf: ['projectId', 'projectName', 'source'],
+    connect_task: ['intent', 'goal', 'projectName', 'projectId'], get_task_context: ['cursor'], read_file: ['path', 'startLine', 'endLine'],
     edit_draft: ['path', 'search', 'replace', 'version'], compile_and_preview: ['pages', 'dpi'],
     search_tex_packages: ['query'], install_tex_packages: ['packages'], finish_task: ['summary'], task_status: ['taskId'],
   };
@@ -393,6 +762,16 @@ test('tools/list declares closed input schemas, matching every tested argument a
     check(inputSchema);
   }
   const fields = name => list.find(t => t.name === name).inputSchema.properties;
+  for (const name of projectTools) {
+    const { inputSchema, annotations } = list.find(t => t.name === name);
+    assert.deepEqual(inputSchema.required, name === 'create_project' ? ['name'] : name === 'rename_project' ? ['newName'] : []);
+    assert.deepEqual(annotations, { readOnlyHint: ['list_projects', 'get_project'].includes(name), openWorldHint: false });
+  }
+  assert.equal(fields('export_project').includeWorkspace.default, false);
+  assert.equal(fields('list_projects').view.default, 'active');
+  assert.deepEqual(fields('list_projects').view.enum, ['active', 'archived', 'trash', 'all']);
+  assert.equal(fields('download_pdf').source.default, 'published');
+  assert.deepEqual(fields('download_pdf').source.enum, ['published', 'preview']);
   const plan = fields('plan_task_graph');
   assert.deepEqual(Object.keys(plan.assignments.properties), ['analyst', 'researcher', 'reviewer', 'verifier']);
   assert.deepEqual(Object.keys(plan.tasks.items.properties), ['taskId', 'archetype', 'objective', 'readScope', 'dependsOn']);
@@ -756,11 +1135,13 @@ test('a failed or cancelled switch blocks all queued project actions until the p
     ['read_file', { path: 'main.tex' }], ['edit_file', edit], ['edit_selection', selectedEdit],
     ['get_editor_context', {}], ['inspect_file', { path: 'chart.pdf' }], ['import_asset', asset],
     ['finish_task', { summary: '送审' }], ['discard_task', {}],
+    ['open_project', { projectId: 'next' }], ['close_project', { projectName: '下一篇论文' }],
+    ['export_project', {}], ['download_pdf', { source: 'preview' }],
   ];
   for (const cause of ['rejected', 'cancelled', 'invalid']) {
     const c = client(t);
     await c.init();
-    const p = await handshake(c, 1, undefined, goal, fullContext);
+    const p = await handshake(c, 1, undefined, goal, fullContext, projectsEnabled);
     const next = { ...goal, projectName: cause === 'invalid' ? ' ' : '下一篇论文' };
     const blocked = actions.map(([name, args], i) => call(i + 4, name, args));
     c.send(call(2, 'list_files'), call(3, 'connect_task', next), ...blocked);

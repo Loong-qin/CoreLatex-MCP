@@ -1,5 +1,29 @@
 # CoreLatex MCP 版本更新说明
 
+## v0.7.0（2026-12-31）
+
+### 直接管理桌面版项目
+
+[CoreLatex MCP 0.7.0](https://github.com/Loong-qin/CoreLatex-MCP/releases/tag/v0.7.0) 配合 [CoreLatex Desktop 1.7.0](https://github.com/Loong-qin/CoreLatex-Desktop/releases/tag/v1.7.0) 使用。新增 12 个项目管理工具，共 49 个。没有活动标签时，可按名称搜索项目，再用项目 ID 打开或连接。管理项目、导出 ZIP 或下载正式 PDF 无需建立写作任务。
+
+- 查询项目详情与标签状态，打开、切换或关闭标签。可分别查看正常项目、归档和回收站。
+- 新建、重命名、归档、取消归档、移入回收站和恢复项目。这些操作直接生效。插件不提供永久删除功能。
+- 导出已保存项目的 ZIP，下载正式 PDF 或本次试编译的预览 PDF。预览 PDF 需在试编译成功后、结束任务前下载。下载预览不会合并待审更改。
+- Windows 客户端在调用项目工具或开始稿件任务时可按需启动桌面版。安装、列出工具和读取提示不会启动桌面版。可设置 `CORELATEX_MCP_AUTOSTART=0` 关闭自动启动。
+
+### 授权与升级
+
+升级不会扩大已有授权。在桌面版「MCP 插件 → 授权与接入」中开启[「项目管理」](https://github.com/Loong-qin/CoreLatex-MCP/blob/v0.7.0/README.md#管理项目与下载文件)后，「自动跟随」的访问范围会扩展到本人所有项目，包括归档和回收站。「仅此项目」仍限定在原项目。
+
+- **只读 + 项目管理**　可管理标签、导出 ZIP 和下载 PDF。导出工作区还需「完整工具」授权。
+- **修复 + 项目管理**　还可新建、改名、归档、取消归档、移入回收站和恢复项目。新建项目仅限「自动跟随」。
+
+升级前请先结束进行中的任务。下载 [CoreLatex-Setup-x64.exe](https://github.com/Loong-qin/CoreLatex-Desktop/releases/download/v1.7.0/CoreLatex-Setup-x64.exe) 升级桌面版，内置插件会一并更新。
+
+单独安装插件的用户可用[自动安装提示词](https://github.com/Loong-qin/CoreLatex-MCP#让智能体自动安装最新版)升级，或解压 [v0.7.0 源码 ZIP](https://github.com/Loong-qin/CoreLatex-MCP/archive/refs/tags/v0.7.0.zip)，按[安装说明](https://github.com/Loong-qin/CoreLatex-MCP/blob/v0.7.0/README.md#安装与升级)运行完整安装命令。只补装指令会保留原插件版本。升级完成后重新加载客户端的 MCP 服务。
+
+Codex 可用 `$corelatex` 加任务，斜杠菜单显示该技能时也可用 `/corelatex`。Cursor 和 Claude Code 可用 `/corelatex`。也可以直接说“用 CoreLatex”并描述任务。
+
 ## v0.6.0（2026-12-31）
 
 ### 用 /corelatex 发起任务

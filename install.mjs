@@ -7,7 +7,7 @@ import {
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
-import { corelatexPrompt, corelatexPromptText } from './corelatex-mcp.mjs';
+import { corelatexPrompt, corelatexPromptText, tools } from './corelatex-mcp.mjs';
 
 const clients = ['codex', 'claude-desktop', 'claude-code', 'cursor'];
 const usage = '请运行 node install.mjs --client ' + clients.join('|') + ' [--command-only]';
@@ -252,7 +252,7 @@ function prepareCommand(home) {
   }
   const next = managedSkill([
     '---', 'name: ' + corelatexPrompt.name,
-    'description: ' + JSON.stringify(corelatexPrompt.description + ' 用于 /corelatex 或 $corelatex 指定的文稿任务。'),
+    'description: ' + JSON.stringify(corelatexPrompt.description + ' 支持自然语言、Codex 的 $corelatex 和客户端支持时的 /corelatex。'),
     '---', '', corelatexPromptText(), '',
   ].join('\n'));
   return () => replaceFile(file, previous, next) ? 'installed' : 'current';
@@ -264,7 +264,7 @@ export function install(client, env, { commandOnly = false } = {}) {
   const { home, config, format, type } = clientLayout(client, env);
   const installCommand = prepareCommand(home);
   if (commandOnly) {
-    requireSafe(home, '该客户端通过 MCP 提示使用 corelatex，不支持单独安装斜杠命令。');
+    requireSafe(home, '该客户端通过 MCP 提示使用 corelatex，不支持单独安装技能。');
     return { shortcut: installCommand() };
   }
   const local = directory(env.LOCALAPPDATA);
@@ -331,13 +331,11 @@ function verifyProtocol(env, modern) {
   const info = modern ? handshake._meta?.[meta + 'serverInfo'] : handshake.serverInfo;
   const list = results.get(2)?.tools;
   requireSafe(replies.length === 4 && handshake.capabilities?.tools && handshake.capabilities.prompts &&
-    handshake.instructions?.includes('get_task_context') &&
+    handshake.instructions?.includes('list_projects') && handshake.instructions.includes('get_task_context') &&
     results.get(3)?.prompts?.some(p => p.name === corelatexPrompt.name) &&
     results.get(4)?.messages?.[0]?.content?.text === corelatexPromptText() &&
-    info?.name === 'corelatex-mcp' && /^\d+\.\d+\.\d+$/.test(info.version) && Array.isArray(list) &&
-    list.find(t => t?.name === 'get_task_context')?.inputSchema?.properties?.cursor?.type === 'string' &&
-    ['connect_task', 'get_editor_context', 'edit_selection', 'inspect_file', 'import_asset', 'compile_and_preview',
-      'run_parallel_edits', 'finish_task'].every(name => list.some(t => t?.name === name)), failure);
+    info?.name === 'corelatex-mcp' && /^\d+\.\d+\.\d+$/.test(info.version) &&
+    tools.length === 49 && isDeepStrictEqual(list, tools), failure);
   return { version: info.version, tools: list };
 }
 
@@ -365,10 +363,12 @@ if (import.meta.main ?? (process.argv[1] && pathToFileURL(process.argv[1]).href 
         console.log('已验证新旧 MCP 协议、工具清单和提示 corelatex。');
       }
       if (shortcut === 'preserved') {
-        console.warn('已有同名技能或本地修改，已保留。未安装新的 /corelatex 指令。');
+        console.warn('已有同名技能或本地修改，已保留。未安装新的 corelatex 技能。');
         if (commandOnly) process.exitCode = 1;
       } else if (shortcut !== 'prompt') {
-        console.log('已配置 /corelatex。重新加载客户端后，在斜杠菜单中选择 corelatex 并附上任务。');
+        console.log(args[1] === 'codex'
+          ? '已配置 corelatex 技能。重新加载 Codex 后，可用 $corelatex 或自然语言描述任务。客户端支持时也可用 /corelatex。'
+          : '已配置 corelatex 技能。重新加载客户端后，可用自然语言描述任务。客户端支持时也可用 /corelatex。');
       }
     }
   } catch (error) {
